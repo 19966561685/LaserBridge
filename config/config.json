@@ -1,0 +1,38 @@
+{
+  "plc": {
+    "host": "192.168.2.1",
+    "port": 502,
+    "unit_id": 1,
+    "poll_ms": 150,
+    "timeout_ms": 1000,
+    "heartbeat_timeout_s": 2.5
+  },
+  "variables": {
+    "s1": 1,
+    "s2": 1,
+    "pad_width": 4
+  },
+  "print": {
+    "send_timeout_s": 4.0
+  },
+  "devices": [
+    {
+      "name": "激光机1",
+      "enabled": true,
+      "transport": "serial",
+      "port": "COM3",
+      "baudrate": 19200,
+      "timeout_ms": 800,
+      "retries": 2
+    },
+    {
+      "name": "激光机2",
+      "enabled": true,
+      "transport": "serial",
+      "port": "COM4",
+      "baudrate": 19200,
+      "timeout_ms": 800,
+      "retries": 2
+    }
+  ]
+}

@@ -1,0 +1,142 @@
+"""主流程：监听两个信号计数器的变化 -> 改 S1/S2 -> 下发 SetVars。
+
+规则（与现场工艺一致）：
+  · 接头信号变化（换料）：S1 + 1，S2 重新从 1 开始
+  · 打印信号变化（打完一件）：S1 不变，S2 + 1
+
+上位机**不控制激光机启停**，只负责把变量准备好；激光机由硬件触发自行打码。
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+
+from . import registers as R
+from .device import DeviceState, JobResult, LaserDevice
+from .jobs import make_setvars_job
+
+MAX_DELTA_WARN = 50      # 一次轮询内信号跳变超过这个值就告警（多半是节拍异常）
+
+
+class PrintCoordinator(threading.Thread):
+    def __init__(self, devices: list[LaserDevice], store, bus, logger, cfg: dict | None = None,
+                 pad_width: int = 4) -> None:
+        super().__init__(name="coordinator", daemon=True)
+        self.devices = devices
+        self.store = store
+        self.bus = bus
+        self.log = logger
+        self.pad_width = int(pad_width)
+        self.send_timeout = float((cfg or {}).get("send_timeout_s", 4.0))
+        self._stop_event = threading.Event()
+        self._synced: dict[int, bool] = {}
+
+    def stop(self) -> None:
+        self._stop_event.set()
+
+    # ------------------------------------------------------------ 主循环
+    def run(self) -> None:
+        last_joint: int | None = None
+        last_print: int | None = None
+
+        while not self._stop_event.is_set():
+            st = self.store.snapshot()
+
+            if last_joint is None:
+                last_joint, last_print = st.joint_seq, st.print_seq
+                self._sync_ready_devices(st, initial=True)
+
+            changed = False
+            reason = ""
+
+            # 接头信号（换料）：S1+1，S2 归 1
+            if st.joint_seq != last_joint:
+                delta = self._delta(last_joint, st.joint_seq, "接头信号")
+                last_joint = st.joint_seq
+                if delta:
+                    st = self.store.update(s1=st.s1 + delta, s2=1)
+                    reason = "接头信号"
+                    changed = True
+                    self.log.info(
+                        "接头信号 ×%d（换料）→ S1=%s，S2 重置为 %s",
+                        delta, self._fmt(st.s1), self._fmt(st.s2),
+                    )
+
+            # 打印信号（打完一件）：S2+1，S1 不变
+            if st.print_seq != last_print:
+                delta = self._delta(last_print, st.print_seq, "打印信号")
+                last_print = st.print_seq
+                if delta:
+                    st = self.store.update(s2=st.s2 + delta)
+                    reason = (reason + "+" if reason else "") + "打印信号"
+                    changed = True
+                    self.log.info(
+                        "打印信号 ×%d → S1=%s（不变），S2=%s",
+                        delta, self._fmt(st.s1), self._fmt(st.s2),
+                    )
+
+            if changed:
+                if st.sending:
+                    self._send_values(st, reason)
+                else:
+                    self.log.warning("软件已停止运行，新值 %s/%s 未下发", self._fmt(st.s1), self._fmt(st.s2))
+
+            self._sync_ready_devices(st)
+            self.bus.machine_state.emit(st)
+            self._stop_event.wait(0.03)
+
+    # ------------------------------------------------------------ 基础动作
+    def _fmt(self, value: int) -> str:
+        return R.format_var(value, self.pad_width)
+
+    def _delta(self, old: int, new: int, name: str) -> int:
+        delta = new - old
+        if delta < 0:
+            self.log.warning("%s 计数回退（%s → %s），视为 PLC 复位，仅同步基线", name, old, new)
+            return 0
+        if delta > MAX_DELTA_WARN:
+            self.log.warning("%s 一次变化 %d 次，请检查 PLC 节拍或轮询周期", name, delta)
+        return delta
+
+    def _send_values(self, st, reason: str, only: list[LaserDevice] | None = None) -> None:
+        active = [d for d in (only or self.devices) if d.enabled and d.state == DeviceState.READY]
+        if not active:
+            self.log.warning("没有就绪的设备，变量 %s/%s 未下发", self._fmt(st.s1), self._fmt(st.s2))
+            return
+
+        futures = []
+        for dev in active:
+            fut = dev.submit(
+                make_setvars_job(st.s1, st.s2, self.pad_width, reason), ttl=self.send_timeout
+            )
+            futures.append((dev, fut))
+
+        errcode = R.ERR_NONE
+        for dev, fut in futures:
+            try:
+                res: JobResult = fut.result(timeout=self.send_timeout)
+            except Exception:  # noqa: BLE001
+                res = JobResult(False, "下发超时", R.ERR_DEV1_SEND if dev.index == 0 else R.ERR_DEV2_SEND)
+            if not res.ok:
+                errcode = res.errcode or (R.ERR_DEV1_SEND if dev.index == 0 else R.ERR_DEV2_SEND)
+                self.log.error("[%s] 下发失败：%s", dev.name, res.message)
+
+        if errcode:
+            self.store.update(errcode=errcode)
+        elif self.store.snapshot().errcode in (
+            R.ERR_DEV1_NAK, R.ERR_DEV2_NAK, R.ERR_DEV1_SEND, R.ERR_DEV2_SEND
+        ):
+            self.store.update(errcode=R.ERR_NONE)
+
+    def _sync_ready_devices(self, st, initial: bool = False) -> None:
+        """设备刚连上（或断线重连）时，补发一次当前值，避免激光机里还是旧码。"""
+        for dev in self.devices:
+            ready = dev.state == DeviceState.READY and dev.enabled
+            if ready and not self._synced.get(dev.index):
+                self._synced[dev.index] = True
+                self.log.info("[%s] 已就绪，下发当前变量 S1=%s S2=%s",
+                              dev.name, self._fmt(st.s1), self._fmt(st.s2))
+                self._send_values(st, "连接初始化", only=[dev])
+            elif not ready:
+                self._synced[dev.index] = False
