@@ -23,6 +23,7 @@ sys.path.insert(0, str(ROOT))
 from laserbridge import registers as R  # noqa: E402
 from laserbridge.coordinator import PrintCoordinator  # noqa: E402
 from laserbridge.device import DeviceState, LaserDevice  # noqa: E402
+from laserbridge.modbus import ModbusTcpClient  # noqa: E402
 from laserbridge.plc_link import PlcLink  # noqa: E402
 from laserbridge.state import MachineState, StateStore  # noqa: E402
 from tools import laser_sim, plc_sim  # noqa: E402
@@ -87,6 +88,7 @@ class TestEndToEnd(unittest.TestCase):
             [self.d1, self.d2], self.store, bus, self.log,
             {"send_timeout_s": 3.0}, pad_width=4,
         )
+        self.coord.reset_clear = self.plc.clear_reset
         self.coord.start()
 
         self.assertTrue(
@@ -159,6 +161,84 @@ class TestEndToEnd(unittest.TestCase):
         self.assertTrue(wait_for(lambda: self.store.snapshot().s2 == 3))
         self.assertTrue(wait_for(lambda: self.l1.snapshot()["S2"] == "0003"))
         self.assertEqual(self.l2.snapshot()["S2"], before, "未启用的设备不应收到新值")
+
+    def test_counter_correction(self):
+        """人工校正 PLC 计数器：写入后不应被误判为回退，S1/S2 保持不变。"""
+        self.plc_state.print_pulse(5)
+        self.assertTrue(wait_for(lambda: self.store.snapshot().s2 == 6))
+
+        ok, msg, actual = self.plc.write_counters(3, 0)
+        self.assertTrue(ok, msg)
+        self.assertEqual(actual, (3, 0))
+
+        self.coord.resync_counters(*actual)
+        time.sleep(0.6)
+        st = self.store.snapshot()
+        self.assertEqual(st.print_seq, 0)
+        self.assertEqual(st.joint_seq, 3)
+        self.assertEqual((st.s1, st.s2), (1, 6), "校正计数器不应改变 S1/S2")
+
+        # 校正之后 PLC 继续累加：打一件 → 打印信号 0→1 → S2 6→7
+        self.plc_state.print_pulse(1)
+        self.assertTrue(wait_for(lambda: self.store.snapshot().s2 == 7),
+                        f"状态={self.store.snapshot()}")
+
+    def test_reset_request_level(self):
+        """复位是电平式：PLC 置 1 → S1/S2 归 1 并下发 → 软件把该地址清回 0。"""
+        self.plc_state.print_pulse(3)
+        self.assertTrue(wait_for(lambda: self.store.snapshot().s2 == 4))
+        self.plc_state.joint_pulse()
+        self.assertTrue(wait_for(lambda: self.store.snapshot().s1 == 2))
+        self.plc_state.print_pulse(2)
+        self.assertTrue(wait_for(lambda: self.store.snapshot().s2 == 3))
+
+        self.plc_state.request_reset()
+        self.assertTrue(
+            wait_for(lambda: (self.store.snapshot().s1, self.store.snapshot().s2) == (1, 1)),
+            f"状态={self.store.snapshot()}",
+        )
+        # 软件必须把请求位清回 0，否则会无限重复复位
+        self.assertTrue(wait_for(lambda: self.plc_state.snapshot()["reset"] == 0), "复位请求位未清除")
+        self.assertEqual(self.store.snapshot().reset_req, 0)
+
+        self.assertTrue(wait_for(lambda: self.l1.snapshot()["S2"] == "0001"))
+        self.assertTrue(wait_for(lambda: self.l2.snapshot()["S2"] == "0001"))
+        self.assertEqual(self.l1.snapshot()["S1"], "0001")
+
+        # 清位后不应再触发：再打一件，S2 应为 2
+        self.plc_state.print_pulse(1)
+        self.assertTrue(wait_for(lambda: self.store.snapshot().s2 == 2))
+
+    def test_enable_mask_written_to_plc(self):
+        """启用状态回写到 VW1038：仅1号=1 仅2号=2 都启用=3 都不启用=0。"""
+        client = ModbusTcpClient("127.0.0.1", PLC_PORT, 1, 1.0)
+        client.connect()
+        try:
+            for mask in (1, 2, 3, 0):
+                self.store.update(enable_mask=mask)
+                self.assertTrue(
+                    wait_for(lambda m=mask: client.read_holding(0, R.REG_COUNT)[R.OFF_DEV_ENABLE] == m),
+                    f"启用状态 {mask} 未回写",
+                )
+        finally:
+            client.close()
+
+    def test_param_write(self):
+        """产品间隔/补偿脉冲写入 PLC 并回读。"""
+        ok, msg = self.plc.write_params(500, 20)
+        self.assertTrue(ok, msg)
+        snap = self.plc_state.snapshot()
+        self.assertEqual(snap["interval"], 500)
+        self.assertEqual(snap["compensation"], 20)
+
+    def test_param_auto_push_on_connect(self):
+        """set_params 登记后，轮询线程应自动写入 PLC。"""
+        self.plc.set_params(123, 45)
+        self.assertTrue(
+            wait_for(lambda: self.plc_state.snapshot()["interval"] == 123),
+            "参数未自动下发",
+        )
+        self.assertEqual(self.plc_state.snapshot()["compensation"], 45)
 
     def test_never_starts_marking(self):
         """全程不允许触发打标：两台仿真器的打标计数必须保持 0。"""

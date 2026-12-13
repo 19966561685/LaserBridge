@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 
 from PySide6.QtCore import Qt, QTimer
@@ -9,6 +10,8 @@ from PySide6.QtGui import QFont, QIcon, QIntValidator
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QFormLayout,
     QFrame,
     QGridLayout,
@@ -17,6 +20,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QSpinBox,
@@ -39,6 +43,43 @@ STATE_COLOR = {
     DeviceState.BUSY: "#1a73e8",
     DeviceState.ERROR: "#d93025",
 }
+
+
+class CounterDialog(QDialog):
+    """计数器校正：把 PLC 里的接头/打印信号计数改成指定值。"""
+
+    def __init__(self, joint: int, print_seq: int, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("计数器校正")
+        self.setModal(True)
+
+        self.spin_joint = QSpinBox()
+        self.spin_joint.setRange(0, 2_000_000_000)
+        self.spin_joint.setValue(int(joint))
+        self.spin_print = QSpinBox()
+        self.spin_print.setRange(0, 2_000_000_000)
+        self.spin_print.setValue(int(print_seq))
+
+        self.chk_reset = QCheckBox("同时把 S1 / S2 重置为 0001")
+        self.chk_reset.setChecked(False)
+
+        form = QFormLayout()
+        form.addRow("接头信号计数", self.spin_joint)
+        form.addRow("打印信号计数", self.spin_print)
+        form.addRow("", self.chk_reset)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText("写入")
+        buttons.button(QDialogButtonBox.Cancel).setText("取消")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+
+        layout = QVBoxLayout(self)
+        layout.addLayout(form)
+        layout.addWidget(buttons)
+
+    def values(self) -> tuple[int, int, bool]:
+        return self.spin_joint.value(), self.spin_print.value(), self.chk_reset.isChecked()
 
 
 class DevicePanel(QGroupBox):
@@ -148,14 +189,24 @@ class MainWindow(QMainWindow):
             dev.start()
 
         # 启动即自动连接 PLC，界面上不再提供断开按钮
+        self.wake_event = threading.Event()
         self.plc = PlcLink(cfg["plc"], bus, self.store, logger)
+        self.plc.wake_event = self.wake_event
+        self.plc.set_params(
+            int(cfg.get("params", {}).get("interval_pulses", 0)),
+            int(cfg.get("params", {}).get("compensation_pulses", 0)),
+        )
         self.plc.start()
         logger.info("正在连接 PLC %s:%s ...", cfg["plc"]["host"], cfg["plc"]["port"])
 
         self.coord = PrintCoordinator(
-            self.devices, self.store, bus, logger, cfg["print"], pad_width=self.pad_width
+            self.devices, self.store, bus, logger, cfg["print"], pad_width=self.pad_width,
+            wake_event=self.wake_event,
         )
+        # 复位请求是电平式：协调器处理完回调这里，把 PLC 那边的 1 清回 0
+        self.coord.reset_clear = lambda: bool(self.plc is not None and self.plc.clear_reset())
         self.coord.start()
+        self._refresh_enable_mask()
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._refresh)
@@ -169,6 +220,15 @@ class MainWindow(QMainWindow):
     def _set_enabled(self, dev: LaserDevice, checked: bool) -> None:
         dev.enabled = checked
         self.log.info("%s %s", dev.name, "已启用" if checked else "已停用")
+        self._refresh_enable_mask()
+
+    def _refresh_enable_mask(self) -> None:
+        """把两台激光机的启用状态合成一个值回写给 PLC（VW1038）：0/1/2/3。"""
+        mask = 0
+        for index, panel in enumerate(self.panels):
+            if panel.enable.isChecked():
+                mask |= 1 << index
+        self.store.update(enable_mask=mask)
 
     # ---------------------------------------------------------------- 界面
     def _build_ui(self, cfg: dict) -> None:
@@ -179,6 +239,7 @@ class MainWindow(QMainWindow):
 
         root.addWidget(self._build_header())
         root.addWidget(self._build_vars())
+        root.addWidget(self._build_params())
 
         device_row = QHBoxLayout()
         device_row.setSpacing(10)
@@ -241,6 +302,7 @@ class MainWindow(QMainWindow):
         self.lbl_hb = QLabel("心跳：-")
         self.lbl_joint = QLabel("接头信号：-")
         self.lbl_print = QLabel("打印信号：-")
+        self.lbl_reset = QLabel("复位请求：-")
 
         row1 = QHBoxLayout()
         row1.setSpacing(8)
@@ -259,8 +321,12 @@ class MainWindow(QMainWindow):
 
         row2 = QHBoxLayout()
         row2.setSpacing(18)
-        for widget in (self.lbl_hb, self.lbl_joint, self.lbl_print):
+        for widget in (self.lbl_hb, self.lbl_joint, self.lbl_print, self.lbl_reset):
             row2.addWidget(widget)
+        row2.addSpacing(12)
+        self.btn_counter = QPushButton("计数器校正…")
+        self.btn_counter.clicked.connect(self._open_counter_dialog)
+        row2.addWidget(self.btn_counter)
         row2.addStretch(1)
 
         outer.addLayout(row1)
@@ -300,6 +366,36 @@ class MainWindow(QMainWindow):
         row.addSpacing(12)
         row.addWidget(btn_apply)
         row.addWidget(btn_send)
+        row.addStretch(1)
+
+        box.setLayout(row)
+        return box
+
+    def _build_params(self) -> QWidget:
+        box = QGroupBox("产品参数")
+        row = QHBoxLayout()
+
+        pcfg = self.cfg.get("params", {})
+        self.spin_interval = QSpinBox()
+        self.spin_interval.setRange(0, 1_000_000)
+        self.spin_interval.setValue(int(pcfg.get("interval_pulses", 0)))
+        self.spin_interval.setFixedWidth(130)
+
+        self.spin_compensation = QSpinBox()
+        self.spin_compensation.setRange(0, 1_000_000)
+        self.spin_compensation.setValue(int(pcfg.get("compensation_pulses", 0)))
+        self.spin_compensation.setFixedWidth(130)
+
+        btn_write = QPushButton("写入 PLC")
+        btn_write.clicked.connect(self._write_params)
+
+        row.addWidget(QLabel("补偿脉冲"))
+        row.addWidget(self.spin_compensation)
+        row.addSpacing(18)
+        row.addWidget(QLabel("打码间隔脉冲"))
+        row.addWidget(self.spin_interval)
+        row.addSpacing(12)
+        row.addWidget(btn_write)
         row.addStretch(1)
 
         box.setLayout(row)
@@ -373,6 +469,7 @@ class MainWindow(QMainWindow):
         self.lbl_hb.setText(f"心跳：{snapshot.plc_heartbeat} {'正常' if snapshot.plc_heartbeat_ok else '停滞'}")
         self.lbl_joint.setText(f"接头信号：{snapshot.joint_seq}")
         self.lbl_print.setText(f"打印信号：{snapshot.print_seq}")
+        self.lbl_reset.setText(f"复位请求：{snapshot.reset_req}")
 
     def _on_machine_state(self, snapshot) -> None:
         self._last_state = snapshot
@@ -448,6 +545,11 @@ class MainWindow(QMainWindow):
             self.plc.stop()
             self.plc.join(timeout=2.0)
         self.plc = PlcLink(self.cfg["plc"], self.bus, self.store, self.log)
+        self.plc.wake_event = self.wake_event
+        self.plc.set_params(
+            int(self.cfg.get("params", {}).get("interval_pulses", 0)),
+            int(self.cfg.get("params", {}).get("compensation_pulses", 0)),
+        )
         self.plc.start()
         self.log.info(
             "正在连接 PLC %s:%s（从站号 %s）...",
@@ -464,6 +566,10 @@ class MainWindow(QMainWindow):
         if s2 is not None:
             self.cfg["variables"]["s2"] = s2
         self.cfg["variables"]["pad_width"] = self.pad_width
+        self.cfg["params"] = {
+            "interval_pulses": self.spin_interval.value(),
+            "compensation_pulses": self.spin_compensation.value(),
+        }
         self.cfg["plc"] = self._plc_cfg_from_ui()
         save_config(self.cfg)
         # 保存配置也要让当前运行状态跟上，否则会出现“文件改了但下次还发旧值”
@@ -492,6 +598,57 @@ class MainWindow(QMainWindow):
         )
         for dev in active:
             dev.submit(make_setvars_job(s1, s2, self.pad_width, "手动"), ttl=5.0)
+
+    def _write_params(self) -> None:
+        if self.plc is None or not self.plc.client.connected:
+            self.log.warning("PLC 未连接，产品参数未写入")
+            QMessageBox.warning(self, "无法写入", "PLC 未连接")
+            return
+
+        interval = self.spin_interval.value()
+        compensation = self.spin_compensation.value()
+        ok, msg = self.plc.write_params(interval, compensation)
+        if not ok:
+            self.log.error("产品参数写入失败：%s", msg)
+            QMessageBox.warning(self, "写入失败", msg)
+            return
+
+        self.cfg.setdefault("params", {})
+        self.cfg["params"]["interval_pulses"] = interval
+        self.cfg["params"]["compensation_pulses"] = compensation
+        save_config(self.cfg)
+        self.log.info("棒号补偿 / 打码间隔已写入并保存：%s", msg)
+
+    def _open_counter_dialog(self) -> None:
+        if self.plc is None or not self.plc.client.connected:
+            self.log.warning("PLC 未连接，无法校正计数器")
+            QMessageBox.warning(self, "无法写入", "PLC 未连接")
+            return
+
+        snap = self.store.snapshot()
+        dlg = CounterDialog(snap.joint_seq, snap.print_seq, self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+
+        joint, print_seq, reset_vars = dlg.values()
+        ok, msg, actual = self.plc.write_counters(joint, print_seq)
+        if not ok:
+            self.log.error("计数器写入失败：%s", msg)
+            QMessageBox.warning(self, "写入失败", msg)
+            return
+
+        self.log.info("计数器校正成功：%s", msg)
+        # 用回读到的真实值做新基线，避免下一轮被误判成计数器回退
+        if actual is not None:
+            self.coord.resync_counters(*actual)
+
+        if reset_vars:
+            self.store.update(s1=1, s2=1)
+            self._sync_edits(self.store.snapshot())
+            for dev in self.devices:
+                if dev.enabled and dev.state == DeviceState.READY:
+                    dev.submit(make_setvars_job(1, 1, self.pad_width, "计数器校正归零"), ttl=5.0)
+            self.log.info("S1 / S2 已重置为 0001")
 
     def _probe(self, dev: LaserDevice) -> None:
         dev.submit(make_probe_job(), ttl=5.0)

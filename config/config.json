@@ -3,7 +3,7 @@
     "host": "192.168.2.1",
     "port": 502,
     "unit_id": 1,
-    "poll_ms": 150,
+    "poll_ms": 80,
     "timeout_ms": 1000,
     "heartbeat_timeout_s": 2.5
   },
@@ -15,12 +15,16 @@
   "print": {
     "send_timeout_s": 4.0
   },
+  "params": {
+    "interval_pulses": 0,
+    "compensation_pulses": 0
+  },
   "devices": [
     {
       "name": "激光机1",
       "enabled": true,
-      "transport": "serial",
-      "port": "COM3",
+      "transport": "socket",
+      "port": "127.0.0.1:17241",
       "baudrate": 19200,
       "timeout_ms": 800,
       "retries": 2
@@ -28,8 +32,8 @@
     {
       "name": "激光机2",
       "enabled": true,
-      "transport": "serial",
-      "port": "COM4",
+      "transport": "socket",
+      "port": "127.0.0.1:17242",
       "baudrate": 19200,
       "timeout_ms": 800,
       "retries": 2

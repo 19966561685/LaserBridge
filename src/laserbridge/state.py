@@ -15,9 +15,11 @@ class MachineState:
     s2: int = 1
     # 下发使能（暂停时继续计算但不发给激光机）
     sending: bool = True
-    # 与 PLC 的交互：两个信号计数器
+    # 与 PLC 的交互：两个信号计数器 + 复位信号
     joint_seq: int = 0
     print_seq: int = 0
+    reset_req: int = 0        # 复位请求电平（0/1），处理完由软件清 0
+    enable_mask: int = 3      # 激光机启用状态回写：0/1/2/3
     # 诊断
     errcode: int = 0
     plc_online: bool = False

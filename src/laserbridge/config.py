@@ -12,7 +12,7 @@ DEFAULT_CONFIG: dict = {
         "host": "192.168.2.1",
         "port": 502,
         "unit_id": 1,
-        "poll_ms": 150,
+        "poll_ms": 80,
         "timeout_ms": 1000,
         "heartbeat_timeout_s": 2.5,
     },
@@ -23,6 +23,10 @@ DEFAULT_CONFIG: dict = {
     },
     "print": {
         "send_timeout_s": 4.0,
+    },
+    "params": {
+        "interval_pulses": 0,
+        "compensation_pulses": 0,
     },
     "devices": [
         {

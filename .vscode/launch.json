@@ -1,0 +1,50 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "上位机 LaserBridge",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/app.py",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "python": "C:\\Users\\陈天胜\\AppData\\Local\\Programs\\Python\\Python311\\python.exe",
+      "justMyCode": false
+    },
+    {
+      "name": "PLC 仿真器",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/src/tools/plc_sim.py",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "python": "C:\\Users\\陈天胜\\AppData\\Local\\Programs\\Python\\Python311\\python.exe",
+      "justMyCode": true
+    },
+    {
+      "name": "激光机仿真器",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/src/tools/laser_sim.py",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "python": "C:\\Users\\陈天胜\\AppData\\Local\\Programs\\Python\\Python311\\python.exe",
+      "justMyCode": true
+    },
+    {
+      "name": "全部测试",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "unittest",
+      "args": [
+        "tests.test_protocol",
+        "tests.test_integration",
+        "tests.test_end_to_end"
+      ],
+      "cwd": "${workspaceFolder}/src",
+      "console": "integratedTerminal",
+      "python": "C:\\Users\\陈天胜\\AppData\\Local\\Programs\\Python\\Python311\\python.exe",
+      "justMyCode": true
+    }
+  ]
+}

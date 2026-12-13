@@ -53,14 +53,23 @@ class PlcSimState:
             with self.lock:
                 self.regs[R.OFF_PLC_HEARTBEAT] = (self.regs[R.OFF_PLC_HEARTBEAT] + 1) & 0xFFFF
 
+    def request_reset(self) -> None:
+        """复位请求：电平式，把 VD1014 置 1，上位机处理完会清回 0。"""
+        with self.lock:
+            self.regs[R.OFF_RESET_REQ] = 0
+            self.regs[R.OFF_RESET_REQ + 1] = 1
+
     # ------------------------------------------------------------ 快照
     def snapshot(self) -> dict:
         with self.lock:
             return {
                 "joint": R.to_dint(self.regs, R.OFF_JOINT_SEQ),
                 "print": R.to_dint(self.regs, R.OFF_PRINT_SEQ),
+                "reset": R.to_dint(self.regs, R.OFF_RESET_REQ),
                 "s1": R.to_dint(self.regs, R.OFF_CUR_S1),
                 "s2": R.to_dint(self.regs, R.OFF_CUR_S2),
+                "interval": R.to_dint(self.regs, R.OFF_PARAM_INTERVAL),
+                "compensation": R.to_dint(self.regs, R.OFF_PARAM_COMPENSATION),
                 "err": self.regs[R.OFF_ERRCODE],
                 "status": self.regs[R.OFF_STATUS],
                 "sw_hb": self.regs[R.OFF_SW_HEARTBEAT],
@@ -169,11 +178,15 @@ def run_gui(port: int = DEFAULT_PORT) -> None:
     ttk.Button(
         btns, text="打印信号 ×10", command=lambda: state.print_pulse(10)
     ).pack(side="left", padx=4)
+    ttk.Button(
+        btns, text="复位请求", command=lambda: state.request_reset()
+    ).pack(side="left", padx=4)
 
     tip = ttk.Label(
         root,
-        text="接头信号 → S1+1、S2 归 0001\n打印信号 → S2+1，S1 不变\n\n"
-             "上位机只监听这两个计数器并下发变量，不控制激光机打印。",
+        text="接头信号 → S1+1、S2 归 0001\n打印信号 → S2+1，S1 不变\n"
+             "复位请求 → S1、S2 同时归 0001（置 1，上位机处理完自动清 0）\n\n"
+             "上位机只监听这三个计数器并下发变量，不控制激光机打印。",
         justify="left",
         padding=8,
     )
@@ -183,9 +196,10 @@ def run_gui(port: int = DEFAULT_PORT) -> None:
         snap = state.snapshot()
         lbl.config(
             text=(
-                f"接头信号 {snap['joint']:>5}    打印信号 {snap['print']:>5}\n"
-                f"软件回写 S1={snap['s1']:>6}  S2={snap['s2']:>6}    "
-                f"错误码 {snap['err']}   软件心跳 {snap['sw_hb']}   状态字 {snap['status']:#06x}"
+                f"接头 {snap['joint']:>5}   打印 {snap['print']:>5}   复位请求 {snap['reset']}\n"
+                f"软件回写 S1={snap['s1']:>6}  S2={snap['s2']:>6}   错误 {snap['err']}   "
+                f"心跳 {snap['sw_hb']}  状态 {snap['status']:#06x}\n"
+                f"收到参数：打码间隔 {snap['interval']}  棒号补偿 {snap['compensation']}"
             )
         )
         root.after(200, poll)

@@ -2,16 +2,24 @@
 
 from __future__ import annotations
 
+import os
 import sys
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QFont, QIcon
-from PySide6.QtWidgets import QApplication, QMessageBox
+# 允许“直接运行本文件”（VS Code 里对 main.py 按 F5、或 python src/laserbridge/main.py）。
+# main.py 属于 laserbridge 包，里面的 import 用的是相对导入（from .config import ...），
+# 必须有包上下文；直接当脚本跑时 __package__ 为空，这里补上并把 src 加进搜索路径。
+if __package__ in (None, ""):
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    __package__ = "laserbridge"
 
-from .config import app_dir, load_config, resource_path
-from .logging_setup import setup_logging
-from .state import Bus
-from .ui.main_window import MainWindow
+from PySide6.QtCore import Qt  # noqa: E402
+from PySide6.QtGui import QFont, QIcon  # noqa: E402
+from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
+
+from .config import app_dir, load_config, resource_path  # noqa: E402
+from .logging_setup import setup_logging  # noqa: E402
+from .state import Bus  # noqa: E402
+from .ui.main_window import MainWindow  # noqa: E402
 
 
 def main() -> int:
@@ -42,6 +50,6 @@ def main() -> int:
     window.show()
     return app.exec()
 
-
+   
 if __name__ == "__main__":
     sys.exit(main())

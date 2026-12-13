@@ -1,0 +1,17 @@
+{
+  "python.defaultInterpreterPath": "C:\\Users\\陈天胜\\AppData\\Local\\Programs\\Python\\Python311\\python.exe",
+  "python.analysis.extraPaths": [
+    "${workspaceFolder}/src"
+  ],
+  "python.terminal.activateEnvironment": false,
+  "files.encoding": "utf8",
+  "files.eol": "\r\n",
+  "editor.tabSize": 4,
+  "files.exclude": {
+    "**/__pycache__": true,
+    "**/*.pyc": true,
+    "build": true,
+    ".tools": true
+},
+"python-envs.defaultEnvManager": "ms-python.python:system"
+}

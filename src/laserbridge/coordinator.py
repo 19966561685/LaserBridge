@@ -21,7 +21,7 @@ MAX_DELTA_WARN = 50      # 一次轮询内信号跳变超过这个值就告警�
 
 class PrintCoordinator(threading.Thread):
     def __init__(self, devices: list[LaserDevice], store, bus, logger, cfg: dict | None = None,
-                 pad_width: int = 4) -> None:
+                 pad_width: int = 4, wake_event: threading.Event | None = None) -> None:
         super().__init__(name="coordinator", daemon=True)
         self.devices = devices
         self.store = store
@@ -31,9 +31,22 @@ class PrintCoordinator(threading.Thread):
         self.send_timeout = float((cfg or {}).get("send_timeout_s", 4.0))
         self._stop_event = threading.Event()
         self._synced: dict[int, bool] = {}
+        self._resync_request: tuple[int, int] | None = None
+        # 由界面注入：清 PLC 复位请求位（回调，避免协调器直接依赖 PlcLink）
+        self.reset_clear = None
+        self.wake_event = wake_event
 
     def stop(self) -> None:
         self._stop_event.set()
+
+    def resync_counters(self, joint: int, print_seq: int) -> None:
+        """人工改过 PLC 计数器后，把比较基线跟过去，避免被误判成“计数器回退”。
+
+        同时立刻刷新共享状态，防止主循环拿旧快照算出一次假增量。
+        """
+        joint, print_seq = int(joint), int(print_seq)
+        self.store.update(joint_seq=joint, print_seq=print_seq)
+        self._resync_request = (joint, print_seq)
 
     # ------------------------------------------------------------ 主循环
     def run(self) -> None:
@@ -42,6 +55,15 @@ class PrintCoordinator(threading.Thread):
 
         while not self._stop_event.is_set():
             st = self.store.snapshot()
+
+            req = self._resync_request
+            if req is not None:
+                self._resync_request = None
+                last_joint, last_print = req
+                self.log.info("计数器基线已重同步：接头=%s 打印=%s", req[0], req[1])
+                self.bus.machine_state.emit(st)
+                self._stop_event.wait(0.03)
+                continue      # 本轮不做任何增减，避免用旧快照算出假增量
 
             if last_joint is None:
                 last_joint, last_print = st.joint_seq, st.print_seq
@@ -76,6 +98,15 @@ class PrintCoordinator(threading.Thread):
                         delta, self._fmt(st.s1), self._fmt(st.s2),
                     )
 
+            # 复位请求（电平式）：PLC 置 1 → S1、S2 归 0001 → 软件把该地址清 0
+            if st.reset_req:
+                st = self.store.update(s1=1, s2=1, reset_req=0)
+                reason = (reason + "+" if reason else "") + "复位"
+                changed = True
+                self.log.info("收到复位请求 → S1、S2 重置为 0001，并回清请求位")
+                if self.reset_clear is not None and not self.reset_clear():
+                    self.log.warning("复位请求位清除失败，下一轮轮询会再次触发复位")
+
             if changed:
                 if st.sending:
                     self._send_values(st, reason)
@@ -84,7 +115,11 @@ class PrintCoordinator(threading.Thread):
 
             self._sync_ready_devices(st)
             self.bus.machine_state.emit(st)
-            self._stop_event.wait(0.03)
+            if self.wake_event is not None:
+                self.wake_event.wait(0.2)      # 有信号立刻醒，没事就 200ms 兜底
+                self.wake_event.clear()
+            else:
+                self._stop_event.wait(0.03)
 
     # ------------------------------------------------------------ 基础动作
     def _fmt(self, value: int) -> str:
