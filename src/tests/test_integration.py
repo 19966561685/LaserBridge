@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import logging
 import pathlib
+import socketserver
 import sys
+import threading
 import time
 import types
 import unittest
@@ -31,6 +33,8 @@ def dummy_bus():
         log=types.SimpleNamespace(emit=lambda *a, **k: None),
         machine_state=types.SimpleNamespace(emit=lambda *a, **k: None),
         plc_state=types.SimpleNamespace(emit=lambda *a, **k: None),
+        device_diag=types.SimpleNamespace(emit=lambda *a, **k: None),
+        device_raw=types.SimpleNamespace(emit=lambda *a, **k: None),
     )
 
 
@@ -157,6 +161,52 @@ class TestPlcSim(unittest.TestCase):
         self.assertTrue(regs[R.OFF_STATUS] & R.ST_SENDING)
 
 
+class TestFraming(unittest.TestCase):
+    def test_parse_framing(self):
+        from laserbridge.transport import parse_framing
+
+        self.assertEqual(parse_framing("8N1"), (8, "N", 1))
+        self.assertEqual(parse_framing("7e1"), (7, "E", 1))
+        self.assertEqual(parse_framing("8O2"), (8, "O", 2))
+        self.assertEqual(parse_framing("乱写"), (8, "N", 1))
+        self.assertEqual(parse_framing(None), (8, "N", 1))
+
+
+class TestRawMonitor(unittest.TestCase):
+    """报文监视：必须能抓到 GetVersion 的十六进制与激光机的 ACK 应答。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server, cls.state = laser_sim.serve_in_thread(17199)
+        cls.log = logging.getLogger("raw")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def test_tx_rx_hex(self):
+        events: list[str] = []
+        bus = dummy_bus()
+        bus.device_raw = types.SimpleNamespace(emit=lambda i, s: events.append(s))
+        cfg = {"name": "T1", "enabled": True, "transport": "socket",
+               "port": "127.0.0.1:17199", "baudrate": 19200, "framing": "8N1",
+               "timeout_ms": 800, "retries": 2}
+        dev = LaserDevice(0, "T1", cfg, bus, self.log)
+        dev.debug_raw = True
+        dev.start()
+        deadline = time.time() + 5
+        while dev.state != DeviceState.READY and time.time() < deadline:
+            time.sleep(0.05)
+        time.sleep(0.2)
+        dev.shutdown()
+
+        joined = "\n".join(events)
+        self.assertIn("TX", joined)
+        self.assertIn("47 65 74 56 65 72 73 69 6F 6E 3B 0D 0A", joined, "没抓到 GetVersion 的原始字节")
+        self.assertIn("06 3B 30 30 30 30 3B", joined, "没抓到 ACK;0000; 的原始应答")
+
+
 class TestRegisterHelpers(unittest.TestCase):
     def test_dint_roundtrip(self):
         for value in (0, 1, 65535, 65536, 123456789, -1, -100000):
@@ -173,3 +223,55 @@ class TestRegisterHelpers(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _SilentHandler(socketserver.BaseRequestHandler):
+    """只收不回：模拟“串口能打开，但对面不是激光机”。"""
+
+    def handle(self) -> None:
+        while True:
+            try:
+                data = self.request.recv(1024)
+            except OSError:
+                return
+            if not data:
+                return
+
+
+class _SilentServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+class TestSilentPeer(unittest.TestCase):
+    """关键回归：端口打得开但设备不应答，必须判“故障”，不能显示就绪。"""
+
+    def setUp(self):
+        self.log = logging.getLogger("silent")
+        self.server = _SilentServer(("127.0.0.1", 17790), _SilentHandler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def test_silent_port_is_error_not_ready(self):
+        cfg = {
+            "name": "假设备", "enabled": True, "transport": "socket",
+            "port": "127.0.0.1:17790", "baudrate": 19200,
+            "timeout_ms": 800, "retries": 2, "probe_timeout_ms": 400, "reconnect_s": 5.0,
+        }
+        dev = LaserDevice(0, "假设备", cfg, dummy_bus(), self.log)
+        dev.start()
+        seen = set()
+        end = time.time() + 4.0
+        while time.time() < end:
+            seen.add(dev.state)
+            time.sleep(0.02)
+        dev.shutdown()
+
+        self.assertNotIn(DeviceState.READY, seen, f"假设备被判成就绪了：{seen}")
+        self.assertIn(DeviceState.ERROR, seen)
+        self.assertIn("无应答", dev.last_error)
+        # 5 秒退避：4 秒观察窗口内只应尝试 1 次，不应疯狂刷新
+        self.assertEqual(dev.consecutive_failures, 1, f"退避失效，试了 {dev.consecutive_failures} 次")

@@ -53,6 +53,13 @@ class LaserDevice:
         self._thread = threading.Thread(target=self._loop, name=f"dev{index}", daemon=True)
         self._cmd_timeout = float(cfg.get("timeout_ms", 800)) / 1000.0
         self._retries = int(cfg.get("retries", 2))
+        # 连接校验与退避：串口能打开 ≠ 激光机在线，必须“问一句、有应答”才算连上
+        self._probe_timeout = float(cfg.get("probe_timeout_ms", 700)) / 1000.0
+        self._reconnect_s = float(cfg.get("reconnect_s", 5.0))
+        self._next_connect_at = 0.0
+        self.consecutive_failures = 0
+        self.last_ok_at = 0.0
+        self.debug_raw = False          # 报文监视开关（界面上可切换）
 
     # ------------------------------------------------------------ 生命周期
     def start(self) -> None:
@@ -74,16 +81,45 @@ class LaserDevice:
         self.enabled = bool(cfg.get("enabled", True))
         self._cmd_timeout = float(cfg.get("timeout_ms", 800)) / 1000.0
         self._retries = int(cfg.get("retries", 2))
+        self._probe_timeout = float(cfg.get("probe_timeout_ms", 700)) / 1000.0
+        self._reconnect_s = float(cfg.get("reconnect_s", 5.0))
+        self._next_connect_at = 0.0
+        self.consecutive_failures = 0
+        self.last_error = ""
         self.state = DeviceState.OFFLINE
         self._emit_state("参数已更新")
         self.start()
 
     # ------------------------------------------------------------ 状态广播
+    def _raw_sink(self, direction: str, data: bytes) -> None:
+        if not self.debug_raw:
+            return
+        hexs = " ".join(f"{b:02X}" for b in data)
+        text = data.decode("utf-8", "replace").replace("\r", "\\r").replace("\n", "\\n")
+        try:
+            self.bus.device_raw.emit(self.index, f"[{self.name}] {direction} {len(data)}B  {hexs}   «{text}»")
+        except Exception:  # noqa: BLE001
+            pass
+
+    def diag_text(self) -> str:
+        parts = [f"连续失败 {self.consecutive_failures} 次"]
+        if self.last_ok_at:
+            parts.append("最后成功 " + time.strftime("%H:%M:%S", time.localtime(self.last_ok_at)))
+        return " · ".join(parts)
+
     def _emit_state(self, detail: str = "") -> None:
         try:
             self.bus.device_state.emit(self.index, self.state, detail or self.last_error)
+            self.bus.device_diag.emit(self.index, self.diag_text())
         except Exception:  # noqa: BLE001
             pass
+
+    def _fail(self, message: str) -> None:
+        """连接失败：计数 + 退避，状态停在“故障”并保留原因，不要立刻重试刷屏。"""
+        self.consecutive_failures += 1
+        self.last_error = message
+        self._next_connect_at = time.monotonic() + self._reconnect_s
+        self._set_state(DeviceState.ERROR, message)
 
     def _set_state(self, state: str, detail: str = "") -> None:
         if state != self.state or detail:
@@ -102,8 +138,11 @@ class LaserDevice:
         idle_check = 0.0
         while not self._stop.is_set():
             if self._transport is None:
+                wait_left = self._next_connect_at - time.monotonic()
+                if wait_left > 0:
+                    self._stop.wait(min(0.2, wait_left))
+                    continue
                 if not self._try_connect():
-                    time.sleep(1.0)
                     continue
                 idle_check = time.monotonic()
 
@@ -144,8 +183,9 @@ class LaserDevice:
             return
         try:
             r = self._send("GetStatusCode")
-        except Exception:  # noqa: BLE001  关停/链路抖动时静默重连
-            self._close()
+        except Exception as exc:  # noqa: BLE001  关停/链路抖动时静默重连
+            self._close(silent=True)
+            self._fail(f"通讯中断：{exc}")
             return
         if r.ok:
             if r.args and r.args[0] == "-1":
@@ -159,17 +199,33 @@ class LaserDevice:
             transport = build_transport(self.cfg)
             transport.open()
         except TransportError as exc:
-            self.last_error = str(exc)
-            self._set_state(DeviceState.OFFLINE, str(exc))
+            hint = ""
+            text = str(exc)
+            if "PermissionError" in text or "拒绝访问" in text:
+                hint = ("；Windows 对“端口不存在”和“端口被占用”都报拒绝访问，"
+                        "请先在设备管理器确认该 COM 口存在，并关掉其它占用它的软件")
+            self._fail(f"串口打不开：{exc}{hint}")
             return False
 
+        # 关键：端口打开成功不代表对面是激光机，必须发一条命令并收到合法应答
         self._transport = transport
+        transport.raw_log = self._raw_sink
         try:
-            r = self._send("GetVersion")
-            ver = " / ".join(r.args) if r.ok else "?"
-        except Exception:  # noqa: BLE001
-            ver = "?"
+            r = self._send("GetVersion", retries=0, timeout=self._probe_timeout)
+            ver = " / ".join(r.args) if r.ok else f"有应答({r.code})"
+        except TransportError as exc:
+            self._close(silent=True)
+            self._fail(
+                f"{transport.name} 已打开，但激光机无应答（{exc}；一个字节都没收到）——"
+                f"重点查：波特率 {self.cfg.get('baudrate', 19200)} 是否与激光机一致、"
+                f"RS232 交叉线（2/3 对调）、激光机是否处于 Remote 模式"
+                + transport.warning()
+            )
+            return False
+
+        self.consecutive_failures = 0
         self.last_error = ""
+        self.last_ok_at = time.time()
         self._set_state(DeviceState.READY, f"{transport.name}  版本 {ver}")
         self.log.info("[%s] 已连接 %s，版本 %s", self.name, transport.name, ver)
         try:
@@ -178,12 +234,13 @@ class LaserDevice:
             self.marking_counter = None
         return True
 
-    def _close(self) -> None:
+    def _close(self, silent: bool = False) -> None:
         if self._transport is not None:
             self._transport.close()
             self._transport = None
-            self.log.warning("[%s] 链路断开", self.name)
-            self._set_state(DeviceState.OFFLINE, self.last_error or "链路断开")
+            if not silent:
+                self.log.warning("[%s] 链路断开", self.name)
+                self._set_state(DeviceState.OFFLINE, self.last_error or "链路断开")
 
     # ------------------------------------------------------------ 发命令（仅工作线程可调）
     def _send(self, cmd: str, args=(), timeout: float | None = None, retries: int | None = None) -> Result:

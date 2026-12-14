@@ -28,6 +28,10 @@ class PrintCoordinator(threading.Thread):
         self.bus = bus
         self.log = logger
         self.pad_width = int(pad_width)
+        # 打印信号的语义决定号怎么发：
+        #   send_first   —— 打印信号是"这一件要打"的触发（先按当前号发，再 +1 备下一件）
+        #   advance_first—— 打印信号是"这一件已打完"的回执（先 +1，把下一件的号发进去）
+        self.print_order = str((cfg or {}).get("order", "send_first"))
         self.send_timeout = float((cfg or {}).get("send_timeout_s", 4.0))
         self._stop_event = threading.Event()
         self._synced: dict[int, bool] = {}
@@ -85,18 +89,35 @@ class PrintCoordinator(threading.Thread):
                         delta, self._fmt(st.s1), self._fmt(st.s2),
                     )
 
-            # 打印信号（打完一件）：S2+1，S1 不变
+            # 打印信号：S1 不变，S2 处理（顺序由 print_order 决定）
             if st.print_seq != last_print:
                 delta = self._delta(last_print, st.print_seq, "打印信号")
                 last_print = st.print_seq
                 if delta:
-                    st = self.store.update(s2=st.s2 + delta)
-                    reason = (reason + "+" if reason else "") + "打印信号"
-                    changed = True
-                    self.log.info(
-                        "打印信号 ×%d → S1=%s（不变），S2=%s",
-                        delta, self._fmt(st.s1), self._fmt(st.s2),
-                    )
+                    if self.print_order == "advance_first":
+                        st = self.store.update(s2=st.s2 + delta)
+                        reason = (reason + "+" if reason else "") + "打印信号"
+                        changed = True
+                        self.log.info(
+                            "打印信号 ×%d → S1=%s（不变），S2=%s（已下发下一件）",
+                            delta, self._fmt(st.s1), self._fmt(st.s2),
+                        )
+                    else:
+                        # 先按“这一件”的号下发（此时 S2 还是 0001），再把 S2+1 备下一件
+                        current = st
+                        if current.sending:
+                            self._send_values(current, "打印信号")
+                        else:
+                            self.log.warning(
+                                "软件已停止运行，本件 %s/%s 未下发",
+                                self._fmt(current.s1), self._fmt(current.s2),
+                            )
+                        st = self.store.update(s2=current.s2 + delta)
+                        self.log.info(
+                            "打印信号 ×%d → 已下发 S1=%s S2=%s，下一件 S2=%s",
+                            delta, self._fmt(current.s1), self._fmt(current.s2), self._fmt(st.s2),
+                        )
+                        changed = False   # 本件已发；不要再把“下一件”的号刷给激光机
 
             # 复位请求（电平式）：PLC 置 1 → S1、S2 归 0001 → 软件把该地址清 0
             if st.reset_req:

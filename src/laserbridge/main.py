@@ -38,7 +38,7 @@ def main() -> int:
     bus = Bus()
     logger = setup_logging(bus)
     logger.info("=" * 60)
-    logger.info("程序启动，配置文件：%s", app_dir() / "config" / "config.json")
+    logger.info("程序启动 %s，配置文件：%s", "v2.8", app_dir() / "config" / "config.json")
 
     try:
         window = MainWindow(cfg, bus, logger)

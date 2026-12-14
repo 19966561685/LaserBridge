@@ -51,5 +51,7 @@ class Bus(QObject):
 
     log = Signal(str, str)                    # level, text
     device_state = Signal(int, str, str)      # index, state, detail
+    device_diag = Signal(int, str)            # index, 失败次数/最后成功（常驻显示）
+    device_raw = Signal(int, str)             # index, 收发报文（十六进制，需开启监视）
     plc_state = Signal(object)                # MachineState
     machine_state = Signal(object)            # MachineState

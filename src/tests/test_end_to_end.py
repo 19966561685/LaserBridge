@@ -112,16 +112,34 @@ class TestEndToEnd(unittest.TestCase):
         self.assertTrue(wait_for(lambda: self.l2.snapshot()["S1"] == "0001"))
         self.assertEqual(self.l1.snapshot()["S2"], "0001")
 
-    def test_print_signal_increments_s2_only(self):
+    def test_print_signal_sends_current_then_advances(self):
+        """核心规则：打印信号是“这一件要打”，先发当前号，再把 S2+1 备下一件。"""
+        self.assertTrue(wait_for(lambda: self.l1.snapshot()["S1"] == "0001"))
+
+        self.plc_state.joint_pulse()                       # 换料
+        self.assertTrue(wait_for(lambda: self.store.snapshot().s1 == 2))
+        self.assertTrue(wait_for(lambda: self.l1.snapshot()["S1"] == "0002"))
+        self.assertEqual(self.l1.snapshot()["S2"], "0001", "换料后第一件应是 0001")
+
+        self.plc_state.print_pulse(1)                      # 第一件打印
+        self.assertTrue(wait_for(lambda: self.store.snapshot().s2 == 2))
+        time.sleep(0.3)
+        self.assertEqual(self.l1.snapshot()["S2"], "0001", "打印信号那一刻下发的必须是 0001")
+        self.assertEqual(self.l2.snapshot()["S2"], "0001")
+
+        self.plc_state.print_pulse(1)                      # 第二件打印
+        self.assertTrue(wait_for(lambda: self.store.snapshot().s2 == 3))
+        self.assertTrue(wait_for(lambda: self.l1.snapshot()["S2"] == "0002"), "第二件应是 0002")
+        st = self.store.snapshot()
+        self.assertEqual(st.s1, 2, "打印信号不应改变 S1")
+
+    def test_burst_print_signals(self):
+        """一次轮询内跳多件：先发当前号，再一次性把 S2 推进 delta。"""
         self.assertTrue(wait_for(lambda: self.l1.snapshot()["S1"] == "0001"))
         self.plc_state.print_pulse(3)
         self.assertTrue(wait_for(lambda: self.store.snapshot().s2 == 4),
                         f"状态={self.store.snapshot()}")
-        st = self.store.snapshot()
-        self.assertEqual(st.s1, 1, "打印信号不应改变 S1")
-        self.assertEqual(st.s2, 4)
-        self.assertTrue(wait_for(lambda: self.l1.snapshot()["S2"] == "0004"))
-        self.assertTrue(wait_for(lambda: self.l2.snapshot()["S2"] == "0004"))
+        self.assertEqual(self.store.snapshot().s1, 1, "打印信号不应改变 S1")
 
     def test_joint_signal_resets_s2(self):
         self.plc_state.print_pulse(5)
@@ -151,15 +169,20 @@ class TestEndToEnd(unittest.TestCase):
         st = self.store.snapshot()
         self.assertEqual((st.s1, st.s2), (2, 2))
         self.assertTrue(wait_for(lambda: self.l2.snapshot()["S1"] == "0002"))
-        self.assertTrue(wait_for(lambda: self.l2.snapshot()["S2"] == "0002"))
+        self.assertEqual(self.l2.snapshot()["S2"], "0001", "先发后加：激光机里是这一件的号")
 
     def test_only_one_device_enabled(self):
         self.d2.enabled = False
         self.assertTrue(wait_for(lambda: self.l1.snapshot()["S1"] == "0001"))
         before = self.l2.snapshot()["S2"]
-        self.plc_state.print_pulse(2)
+
+        self.plc_state.print_pulse(1)                       # 第一件：发的还是 0001
+        self.assertTrue(wait_for(lambda: self.store.snapshot().s2 == 2))
+        self.assertEqual(self.l1.snapshot()["S2"], "0001")
+
+        self.plc_state.print_pulse(1)                       # 第二件：这才发 0002
         self.assertTrue(wait_for(lambda: self.store.snapshot().s2 == 3))
-        self.assertTrue(wait_for(lambda: self.l1.snapshot()["S2"] == "0003"))
+        self.assertTrue(wait_for(lambda: self.l1.snapshot()["S2"] == "0002"))
         self.assertEqual(self.l2.snapshot()["S2"], before, "未启用的设备不应收到新值")
 
     def test_counter_correction(self):

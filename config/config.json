@@ -13,7 +13,8 @@
     "pad_width": 4
   },
   "print": {
-    "send_timeout_s": 4.0
+    "send_timeout_s": 4.0,
+    "order": "send_first"
   },
   "params": {
     "interval_pulses": 0,
@@ -23,18 +24,20 @@
     {
       "name": "激光机1",
       "enabled": true,
-      "transport": "socket",
-      "port": "127.0.0.1:17241",
+      "transport": "serial",
+      "port": "COM1",
       "baudrate": 19200,
+      "framing": "8N1",
       "timeout_ms": 800,
       "retries": 2
     },
     {
       "name": "激光机2",
       "enabled": true,
-      "transport": "socket",
-      "port": "127.0.0.1:17242",
+      "transport": "serial",
+      "port": "COM2",
       "baudrate": 19200,
+      "framing": "8N1",
       "timeout_ms": 800,
       "retries": 2
     }

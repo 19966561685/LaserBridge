@@ -102,6 +102,6 @@ Ran 30 tests — OK
 ## 交付到现场
 
 1. 拷贝 `dist/LaserBridge.exe` 到工控机任意目录（自带运行时，无需装 Python）；
-2. 首次运行生成 `config/config.json`，界面顶部改 PLC 的 IP / 端口，设备面板改两个串口；
+2. 首次运行生成 `config/config.json`，界面顶部改 PLC 的 IP / 端口，设备面板的串口从**下拉列表选**（点「刷新」扫描，带描述可分辨 CH340 / 蓝牙口）；
 3. 按 `docs/使用说明.md` 第一章设置激光机（**触发模式必须是硬件触发**）；
 4. 按 `docs/寄存器表.md` 让 PLC 侧加 `MBUS_SERVER` 并实现两个信号计数。

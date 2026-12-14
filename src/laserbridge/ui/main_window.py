@@ -35,6 +35,9 @@ from ..coordinator import PrintCoordinator
 from ..device import DeviceState, LaserDevice
 from ..jobs import make_probe_job, make_setvars_job
 from ..plc_link import PlcLink
+from .serial_scan import SerialScanDialog, combo_port, populate_port_combo
+
+APP_VERSION = "v2.8"
 
 STATE_COLOR = {
     DeviceState.OFFLINE: "#9aa0a6",
@@ -95,8 +98,20 @@ class DevicePanel(QGroupBox):
         self.transport.addItems(["serial", "socket"])
         self.transport.setCurrentText(cfg.get("transport", "serial"))
 
-        self.port = QLineEdit(str(cfg.get("port", "COM3")))
-        self.port.setMinimumWidth(140)
+        self.port = QComboBox()
+        self.port.setEditable(True)
+        self.port.setMinimumWidth(240)
+        populate_port_combo(self.port, str(cfg.get("port", "COM1")))
+        self.btn_port_refresh = QPushButton("刷新")
+        self.btn_port_refresh.setFixedWidth(52)
+        self.btn_port_refresh.setToolTip("重新扫描系统串口（插拔 USB 转串口后点这里）")
+        self.btn_port_refresh.clicked.connect(
+            lambda: populate_port_combo(self.port, combo_port(self.port))
+        )
+        port_row = QHBoxLayout()
+        port_row.setSpacing(6)
+        port_row.addWidget(self.port, 1)
+        port_row.addWidget(self.btn_port_refresh)
 
         self.baud = QSpinBox()
         self.baud.setRange(1200, 115200)
@@ -107,8 +122,14 @@ class DevicePanel(QGroupBox):
         form.setLabelAlignment(Qt.AlignRight)
         form.addRow("启用", self.enable)
         form.addRow("链路", self.transport)
-        form.addRow("端口", self.port)
+        form.addRow("端口", port_row)
         form.addRow("波特率", self.baud)
+
+        self.framing = QComboBox()
+        self.framing.addItems(["8N1", "7E1", "8E1", "7O1"])
+        self.framing.setCurrentText(str(cfg.get("framing", "8N1")))
+        self.framing.setToolTip("数据位/校验/停止位。Videojet 有些出厂是 7E1，默认 8N1")
+        form.addRow("帧格式", self.framing)
 
         self.lamp = QLabel("●")
         self.lamp.setFont(QFont("Segoe UI", 16))
@@ -127,19 +148,30 @@ class DevicePanel(QGroupBox):
 
         self.btn_probe = QPushButton("变量自检")
         self.btn_probe.setToolTip("发送 GetVarNames 检查模板里是否存在 S1、S2")
+        self.btn_scan = QPushButton("串口诊断…")
+        self.btn_scan.setToolTip("逐个波特率探测，判断串口对面到底是不是激光机")
+        self.diag = QLabel("连续失败 0 次")
+        self.diag.setStyleSheet("color: palette(mid); font-size: 11px;")
+        btn_row = QHBoxLayout()
+        btn_row.addWidget(self.btn_probe)
+        btn_row.addWidget(self.btn_scan)
 
         layout = QVBoxLayout()
         layout.addLayout(form)
         layout.addLayout(lamp_row)
         layout.addWidget(self.detail)
         layout.addWidget(self.counter)
-        layout.addWidget(self.btn_probe)
+        layout.addWidget(self.diag)
+        layout.addLayout(btn_row)
         self.setLayout(layout)
 
     def set_state(self, state: str, detail: str) -> None:
         self.lamp.setStyleSheet(f"color:{STATE_COLOR.get(state, '#9aa0a6')};")
         self.state_text.setText(state)
         self.detail.setText(detail or "")
+
+    def set_diag(self, text: str) -> None:
+        self.diag.setText(text)
 
     def set_counter(self, value: int | None) -> None:
         self.counter.setText(f"打标次数：{value if value is not None else '-'}")
@@ -149,8 +181,9 @@ class DevicePanel(QGroupBox):
             "name": self.title(),
             "enabled": self.enable.isChecked(),
             "transport": self.transport.currentText(),
-            "port": self.port.text().strip(),
+            "port": combo_port(self.port),
             "baudrate": self.baud.value(),
+            "framing": self.framing.currentText(),
             "timeout_ms": 800,
             "retries": 2,
         }
@@ -162,7 +195,7 @@ class MainWindow(QMainWindow):
         self.cfg = cfg
         self.bus = bus
         self.log = logger
-        self.setWindowTitle("PLC 激光打标控制软件  v1.1")
+        self.setWindowTitle(f"PLC 激光打标控制软件  {APP_VERSION}")
         icon_file = resource_path("assets/app.ico")
         if icon_file.exists():
             self.setWindowIcon(QIcon(str(icon_file)))
@@ -212,8 +245,22 @@ class MainWindow(QMainWindow):
         self.timer.timeout.connect(self._refresh)
         self.timer.start(300)
 
-        for panel, dev in zip(self.panels, self.devices):
+        self._apply_timers: dict[int, QTimer] = {}
+        for index, (panel, dev) in enumerate(zip(self.panels, self.devices)):
             panel.btn_probe.clicked.connect(lambda _=False, d=dev: self._probe(d))
+            panel.btn_scan.clicked.connect(lambda _=False, d=dev: self._serial_scan(d))
+            # 改端口/波特率/帧格式/链路后自动重连（省得忘了点“保存配置并重连”）
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(lambda i=index: self._apply_device_cfg(i))
+            self._apply_timers[index] = timer
+            panel.transport.currentTextChanged.connect(lambda _=None, i=index: self._schedule_apply(i))
+            panel.baud.valueChanged.connect(lambda _=0, i=index: self._schedule_apply(i))
+            panel.framing.currentTextChanged.connect(lambda _=None, i=index: self._schedule_apply(i))
+            panel.port.activated.connect(lambda _=0, i=index: self._schedule_apply(i))
+            line = panel.port.lineEdit()
+            if line is not None:
+                line.editingFinished.connect(lambda i=index: self._schedule_apply(i))
             # 启用开关立即生效，不等“保存配置”
             panel.enable.toggled.connect(lambda checked, d=dev: self._set_enabled(d, checked))
 
@@ -389,10 +436,10 @@ class MainWindow(QMainWindow):
         btn_write = QPushButton("写入 PLC")
         btn_write.clicked.connect(self._write_params)
 
-        row.addWidget(QLabel("补偿脉冲"))
+        row.addWidget(QLabel("棒号补偿脉冲"))  #通过它给每次来一个棒号后补偿一定脉冲才输出
         row.addWidget(self.spin_compensation)
         row.addSpacing(18)
-        row.addWidget(QLabel("打码间隔脉冲"))
+        row.addWidget(QLabel("打码间隔脉冲"))  #通过它来控制每次打码间隔多少脉冲
         row.addWidget(self.spin_interval)
         row.addSpacing(12)
         row.addWidget(btn_write)
@@ -408,10 +455,16 @@ class MainWindow(QMainWindow):
         self.act_run = QPushButton("停止运行")
         self.act_run.setToolTip("停止运行时不再向激光机下发变量；再点一次恢复")
         self.act_run.clicked.connect(self._toggle_sending)
+        self.act_raw = QPushButton("报文监视")
+        self.act_raw.setCheckable(True)
+        self.act_raw.setToolTip("在日志区显示串口实际收发的十六进制报文（排障用）")
+        self.act_raw.toggled.connect(self._toggle_raw)
         self.act_save = QPushButton("保存配置并重连")
         self.act_save.clicked.connect(self._save_and_reconnect)
 
         bar.addWidget(self.act_run)
+        bar.addSeparator()
+        bar.addWidget(self.act_raw)
         bar.addSeparator()
         bar.addWidget(self.act_save)
 
@@ -423,6 +476,8 @@ class MainWindow(QMainWindow):
     def _wire_bus(self) -> None:
         self.bus.log.connect(self._append_log)
         self.bus.device_state.connect(self._on_device_state)
+        self.bus.device_diag.connect(self._on_device_diag)
+        self.bus.device_raw.connect(self._on_device_raw)
         self.bus.plc_state.connect(self._on_plc_state)
         self.bus.machine_state.connect(self._on_machine_state)
 
@@ -457,6 +512,18 @@ class MainWindow(QMainWindow):
             self.panels[index].set_state(state, detail)
             if 0 <= index < len(self.devices):
                 self.panels[index].set_counter(self.devices[index].marking_counter)
+
+    def _on_device_diag(self, index: int, text: str) -> None:
+        if 0 <= index < len(self.panels):
+            self.panels[index].set_diag(text)
+
+    def _toggle_raw(self, checked: bool) -> None:
+        for dev in self.devices:
+            dev.debug_raw = checked
+        self.log.info("报文监视%s", "已开启（日志区显示收发十六进制）" if checked else "已关闭")
+
+    def _on_device_raw(self, index: int, text: str) -> None:
+        self.logview.appendPlainText(text)
 
     def _on_plc_state(self, snapshot) -> None:
         if snapshot.plc_online:
@@ -652,6 +719,35 @@ class MainWindow(QMainWindow):
 
     def _probe(self, dev: LaserDevice) -> None:
         dev.submit(make_probe_job(), ttl=5.0)
+
+    def _schedule_apply(self, index: int) -> None:
+        timer = self._apply_timers.get(index)
+        if timer is not None:
+            timer.start(700)
+
+    def _apply_device_cfg(self, index: int) -> None:
+        """设备参数改动后立即生效并落盘，不用再点“保存配置并重连”。"""
+        if not (0 <= index < len(self.devices)):
+            return
+        cfg = self.panels[index].read_cfg()
+        self.cfg["devices"][index] = cfg
+        save_config(self.cfg)
+        self.devices[index].reconfigure(cfg)
+        self.log.info(
+            "设备%d 参数已生效：端口 %s @ %s %s",
+            index + 1, cfg["port"], cfg["baudrate"], cfg.get("framing", "8N1"),
+        )
+
+    def _serial_scan(self, dev: LaserDevice) -> None:
+        """先释放该设备的串口，再做诊断，结束后自动恢复链路。"""
+        port = str(dev.cfg.get("port", ""))
+        baud = int(dev.cfg.get("baudrate", 19200))
+        dev.shutdown()
+        try:
+            dlg = SerialScanDialog(port, baud, self, str(dev.cfg.get("framing", "8N1")))
+            dlg.exec()
+        finally:
+            dev.start()
 
     # ---------------------------------------------------------------- 退出
     def closeEvent(self, event) -> None:  # noqa: N802
