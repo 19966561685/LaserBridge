@@ -67,6 +67,7 @@ class TestEndToEnd(unittest.TestCase):
                 "transport": "socket",
                 "port": f"127.0.0.1:{port}",
                 "baudrate": 19200,
+                "protocol": "ultimate",   # 端到端测试用两台 Ultimate 仿真器
                 "timeout_ms": 800,
                 "retries": 2,
             }

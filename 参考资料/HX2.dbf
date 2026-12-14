@@ -1,0 +1,26 @@
+CTextString:456:19200:8:1:NONE:NONE:RS_232:PROTOCOL_TIMEOUT:10:if (left(2)=="SM") then
+j=right(inputlen-2)
+send ("MOK")
+endif
+if (left(2)=="VV") then
+V["S1"]=MID(3,4)
+V["S2"]=MID(7,4)
+send ("VOK")
+endif
+if (left(4)=="GETM") then
+send (getcurrentjob())
+endif
+if (left(4)=="GETV") then
+send (GetVariable("right(inputlen-5)"))
+endif
+if (left(4)=="STAT") then
+start
+endif
+if (left(4)=="STOP") then
+stop
+endif
+if (left(4)=="TRIG") then
+trigger
+endif
+
+Config:Input:

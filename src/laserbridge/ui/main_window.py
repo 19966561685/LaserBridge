@@ -37,7 +37,7 @@ from ..jobs import make_probe_job, make_setvars_job
 from ..plc_link import PlcLink
 from .serial_scan import SerialScanDialog, combo_port, populate_port_combo
 
-APP_VERSION = "v2.8"
+APP_VERSION = "v3.0"
 
 STATE_COLOR = {
     DeviceState.OFFLINE: "#9aa0a6",
@@ -89,7 +89,10 @@ class DevicePanel(QGroupBox):
     def __init__(self, index: int, cfg: dict) -> None:
         super().__init__()
         self.index = index
-        self.setTitle(cfg.get("name", f"激光机{index + 1}"))
+        self.legacy = str(cfg.get("protocol") or ("vj7320" if index == 1 else "ultimate")) == "vj7320"
+        name = cfg.get("name", f"激光机{index + 1}")
+        self.setTitle(f"{name}  ·  {'VJ7320' if self.legacy else 'VJ7739'}")
+
 
         self.enable = QCheckBox("启用本设备")
         self.enable.setChecked(bool(cfg.get("enabled", True)))
@@ -129,6 +132,10 @@ class DevicePanel(QGroupBox):
         self.framing.addItems(["8N1", "7E1", "8E1", "7O1"])
         self.framing.setCurrentText(str(cfg.get("framing", "8N1")))
         self.framing.setToolTip("数据位/校验/停止位。Videojet 有些出厂是 7E1，默认 8N1")
+        if self.legacy:
+            self.framing.setCurrentText("8N1")
+            self.framing.setEnabled(False)
+            self.framing.setToolTip("7320 老机型按现场配置固定 19200-8N1，不可改")
         form.addRow("帧格式", self.framing)
 
         self.lamp = QLabel("●")

@@ -34,6 +34,11 @@ def make_probe_job():
     """连接后自检：变量名里必须能找到 S1 与 S2。"""
 
     def job(dev: LaserDevice) -> JobResult:
+        if getattr(dev, "is_legacy", False):
+            return JobResult(
+                True,
+                "VJ7320 无变量查询命令；下发收到 VOK 即表示 S1/S2 已写入",
+            )
         r = dev._send("GetVarNames")
         if not r.ok:
             return JobResult(False, f"GetVarNames 失败：{error_name(r.code)}", dev._err_nak())

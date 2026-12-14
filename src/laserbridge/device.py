@@ -13,7 +13,7 @@ from concurrent.futures import Future
 from dataclasses import dataclass
 from typing import Callable
 
-from . import protocol, registers
+from . import protocol, registers, vj7320
 from .protocol import Result
 from .transport import Transport, TransportError, build_transport
 
@@ -60,6 +60,11 @@ class LaserDevice:
         self.consecutive_failures = 0
         self.last_ok_at = 0.0
         self.debug_raw = False          # 报文监视开关（界面上可切换）
+        # 激光机2 固定为 7320 老机型协议（配置里可用 "protocol" 覆盖，界面不暴露）
+        self.protocol = str(cfg.get("protocol") or ("vj7320" if index == 1 else "ultimate"))
+        self.is_legacy = self.protocol == "vj7320"
+        self.last_vars: tuple[str, str] | None = None   # 7320 探活要重发这组值
+        self._health_interval = 5.0 if self.is_legacy else 2.0
 
     # ------------------------------------------------------------ 生命周期
     def start(self) -> None:
@@ -86,6 +91,9 @@ class LaserDevice:
         self._next_connect_at = 0.0
         self.consecutive_failures = 0
         self.last_error = ""
+        self.protocol = str(self.cfg.get("protocol") or ("vj7320" if self.index == 1 else "ultimate"))
+        self.is_legacy = self.protocol == "vj7320"
+        self._health_interval = 5.0 if self.is_legacy else 2.0
         self.state = DeviceState.OFFLINE
         self._emit_state("参数已更新")
         self.start()
@@ -150,7 +158,7 @@ class LaserDevice:
                 job, fut, deadline = self._queue.get(timeout=0.2)
             except queue.Empty:
                 # 空闲时做一次轻量健康检查，避免“假在线”
-                if time.monotonic() - idle_check > 2.0:
+                if time.monotonic() - idle_check > self._health_interval:
                     idle_check = time.monotonic()
                     self._idle_health_check()
                 continue
@@ -181,6 +189,9 @@ class LaserDevice:
     def _idle_health_check(self) -> None:
         if self._stop.is_set():
             return
+        if self.is_legacy:
+            self._legacy_health_check()
+            return
         try:
             r = self._send("GetStatusCode")
         except Exception as exc:  # noqa: BLE001  关停/链路抖动时静默重连
@@ -192,6 +203,21 @@ class LaserDevice:
                 self._set_state(DeviceState.ERROR, "激光机报警/故障")
             else:
                 self._set_state(DeviceState.READY)
+
+    def _legacy_health_check(self) -> None:
+        """7320 没有 GetStatusCode，探活就是"把当前变量再下发一次"（幂等，收到 VOK 即在）。
+
+        变量重发不会触发打标 —— 7320 的打标由它自己的硬件触发，设变量只是改内容。
+        """
+        if self.last_vars is None:
+            return                       # 还没下发过，等协调器补发
+        try:
+            self._send("SetVars", ["S1", self.last_vars[0], "S2", self.last_vars[1]], retries=0)
+        except Exception as exc:  # noqa: BLE001
+            self._close(silent=True)
+            self._fail(f"VJ7320 通讯中断：{exc}")
+            return
+        self._set_state(DeviceState.READY)
 
     def _try_connect(self) -> bool:
         self._set_state(DeviceState.CONNECTING)
@@ -210,6 +236,17 @@ class LaserDevice:
         # 关键：端口打开成功不代表对面是激光机，必须发一条命令并收到合法应答
         self._transport = transport
         transport.raw_log = self._raw_sink
+
+        if self.is_legacy:
+            # 7320 没有 GetVersion / 状态查询：串口打开即视为链路可用，
+            # 真正的在线确认由“下发变量收到 VOK”完成（协调器就绪后会立刻补发一次）
+            self.consecutive_failures = 0
+            self.last_error = ""
+            self.last_vars = None
+            self.last_ok_at = time.time()
+            self._set_state(DeviceState.READY, f"{transport.name}  VJ7320（无版本查询，等待下发确认）")
+            self.log.info("[%s] 串口已打开（VJ7320 老机型协议），版本/状态不可查询", self.name)
+            return True
         try:
             r = self._send("GetVersion", retries=0, timeout=self._probe_timeout)
             ver = " / ".join(r.args) if r.ok else f"有应答({r.code})"
@@ -251,6 +288,8 @@ class LaserDevice:
         """
         if self._transport is None:
             raise TransportError("链路未建立")
+        if self.is_legacy:
+            return self._send_legacy(cmd, args, timeout, retries)
         transport = self._transport      # 取本地引用，避免 shutdown 期间被置空
         timeout = timeout or self._cmd_timeout
         attempts = (self._retries if retries is None else retries) + 1
@@ -272,6 +311,44 @@ class LaserDevice:
                 except protocol.ProtocolError:
                     continue  # 噪声或事件帧，继续等真正的应答
         raise TransportError(f"{cmd} 无应答")
+
+    def _send_legacy(self, cmd: str, args=(), timeout: float | None = None,
+                     retries: int | None = None) -> Result:
+        """7320 老机型：只支持下发变量（VV + S1(4) + S2(4)），等 VOK。
+
+        这台机器没有 GetVersion / GetStatusCode / Start / Stop，
+        所以除 SetVars 之外的命令一律直接拒绝，避免发出它不认识的东西。
+        """
+        if cmd != "SetVars":
+            raise TransportError(f"VJ7320 协议不支持命令 {cmd}")
+
+        transport = self._transport
+        if transport is None:
+            raise TransportError("链路未建立")
+        timeout = timeout or self._cmd_timeout
+        attempts = (self._retries if retries is None else retries) + 1
+        s1 = str(args[1]) if len(args) > 1 else "0001"
+        s2 = str(args[3]) if len(args) > 3 else "0001"
+        frame = vj7320.encode_vars(s1, s2)
+
+        for _ in range(attempts):
+            transport.write(frame)
+            deadline = time.monotonic() + timeout
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    line = transport.read_frame(remaining)
+                except TimeoutError:
+                    break
+                ok, text = vj7320.parse_reply(line)
+                if ok:
+                    self.last_vars = (vj7320.to_field(s1), vj7320.to_field(s2))
+                    self.last_ok_at = time.time()
+                    return Result(True, code=text, args=list(self.last_vars))
+                self.log.debug("[%s] 忽略非预期应答：%s", self.name, text)
+        raise TransportError(f"VV 下发无 VOK 应答（S1={s1} S2={s2}）")
 
     # ------------------------------------------------------------ 业务动作（在工作线程里被 job 调用）
     def _err_base(self) -> int:

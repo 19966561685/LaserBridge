@@ -47,6 +47,8 @@ DEFAULT_CONFIG: dict = {
             "port": "COM2",
             "baudrate": 19200,
             "framing": "8N1",
+            # 这台是 7320 老机型，协议在代码里写死，界面不暴露
+            "protocol": "vj7320",
             "timeout_ms": 800,
             "retries": 2,
         },

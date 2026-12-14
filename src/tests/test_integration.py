@@ -59,6 +59,7 @@ class TestLaserDevice(unittest.TestCase):
             "transport": "socket",
             "port": f"127.0.0.1:{port}",
             "baudrate": 19200,
+            "protocol": "ultimate",      # 测试里两台都用 Ultimate 仿真器
             "timeout_ms": 800,
             "retries": 2,
         }
@@ -159,6 +160,99 @@ class TestPlcSim(unittest.TestCase):
         self.assertEqual(R.to_dint(regs, R.OFF_CUR_S1), 12)
         self.assertEqual(R.to_dint(regs, R.OFF_CUR_S2), 34)
         self.assertTrue(regs[R.OFF_STATUS] & R.ST_SENDING)
+
+
+class _VJ7320Handler(socketserver.BaseRequestHandler):
+    """模拟 7320 的输入解析脚本：收到 VV 开头的行回 VOK，并记录原始字节。"""
+
+    def handle(self) -> None:
+        buf = b""
+        while True:
+            try:
+                chunk = self.request.recv(256)
+            except OSError:
+                return
+            if not chunk:
+                return
+            buf += chunk
+            while b"\r\n" in buf:
+                line, buf = buf.split(b"\r\n", 1)
+                self.server.received.append(line + b"\r\n")   # type: ignore[attr-defined]
+                if line.startswith(b"VV"):
+                    try:
+                        self.request.sendall(b"VOK\r\n")
+                    except OSError:
+                        return
+
+
+class _VJ7320Server(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(self, addr, handler):
+        super().__init__(addr, handler)
+        self.received: list[bytes] = []
+
+
+class TestVJ7320(unittest.TestCase):
+    """激光机2（7320）：VV+4+4 定长下发，只认 VOK，不发任何控制命令。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server = _VJ7320Server(("127.0.0.1", 17791), _VJ7320Handler)
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+        cls.log = logging.getLogger("vj7320")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def _make_device(self):
+        cfg = {
+            "name": "激光机2", "enabled": True, "transport": "socket",
+            "port": "127.0.0.1:17791", "baudrate": 19200, "framing": "8N1",
+            "protocol": "vj7320", "timeout_ms": 800, "retries": 1,
+        }
+        dev = LaserDevice(1, "激光机2", cfg, dummy_bus(), self.log)
+        dev.start()
+        deadline = time.time() + 5
+        while dev.state != DeviceState.READY and time.time() < deadline:
+            time.sleep(0.05)
+        return dev
+
+    def test_frame_and_reply(self):
+        self.server.received.clear()
+        dev = self._make_device()
+        try:
+            self.assertTrue(dev.is_legacy)
+            # 7320 没有版本查询：连上时不应发任何字节
+            time.sleep(0.4)
+            self.assertEqual(self.server.received, [], f"不该发握手命令：{self.server.received}")
+
+            res = dev.submit(make_setvars_job(2, 1, 4), ttl=5).result(timeout=6)
+            self.assertTrue(res.ok, res.message)
+            self.assertEqual(self.server.received[-1], b"VV00020001\r\n")
+            self.assertEqual(dev.last_vars, ("0002", "0001"))
+
+            # 探活 = 重发同样的变量，仍然只发 VV 帧
+            dev._idle_health_check()
+            self.assertEqual(self.server.received[-1], b"VV00020001\r\n")
+            self.assertEqual(dev.state, DeviceState.READY)
+            for frame in self.server.received:
+                self.assertTrue(frame.startswith(b"VV"), f"出现了非 VV 命令：{frame}")
+                self.assertNotIn(b"Start", frame)
+        finally:
+            dev.shutdown()
+
+    def test_probe_job_friendly(self):
+        dev = self._make_device()
+        try:
+            res = dev.submit(make_probe_job(), ttl=5).result(timeout=6)
+            self.assertTrue(res.ok, res.message)
+            self.assertIn("VJ7320", res.message)
+        finally:
+            dev.shutdown()
 
 
 class TestFraming(unittest.TestCase):

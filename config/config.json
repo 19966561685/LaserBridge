@@ -39,7 +39,8 @@
       "baudrate": 19200,
       "framing": "8N1",
       "timeout_ms": 800,
-      "retries": 2
+      "retries": 2,
+      "protocol": "vj7320"
     }
   ]
 }
