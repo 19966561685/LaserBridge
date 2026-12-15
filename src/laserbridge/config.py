@@ -12,7 +12,7 @@ DEFAULT_CONFIG: dict = {
         "host": "192.168.2.1",
         "port": 502,
         "unit_id": 1,
-        "poll_ms": 80,
+        "poll_ms": 50,
         "timeout_ms": 1000,
         "heartbeat_timeout_s": 2.5,
     },
@@ -22,8 +22,9 @@ DEFAULT_CONFIG: dict = {
         "pad_width": 4,
     },
     "print": {
-        "send_timeout_s": 4.0,
+        "send_timeout_s": 1.5,
         "order": "send_first",
+        "max_catchup": 10,
     },
     "params": {
         "interval_pulses": 0,
@@ -49,6 +50,8 @@ DEFAULT_CONFIG: dict = {
             "framing": "8N1",
             # 这台是 7320 老机型，协议在代码里写死，界面不暴露
             "protocol": "vj7320",
+            "legacy_ack": False,     # 7320 连发时只回一条 VOK，默认不等应答
+            "legacy_gap_ms": 30,
             "timeout_ms": 800,
             "retries": 2,
         },

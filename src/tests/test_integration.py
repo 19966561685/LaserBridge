@@ -34,7 +34,6 @@ def dummy_bus():
         machine_state=types.SimpleNamespace(emit=lambda *a, **k: None),
         plc_state=types.SimpleNamespace(emit=lambda *a, **k: None),
         device_diag=types.SimpleNamespace(emit=lambda *a, **k: None),
-        device_raw=types.SimpleNamespace(emit=lambda *a, **k: None),
     )
 
 
@@ -255,6 +254,118 @@ class TestVJ7320(unittest.TestCase):
             dev.shutdown()
 
 
+class _SilentVVHandler(socketserver.BaseRequestHandler):
+    """收 VV 但一条都不回：模拟“7320 连发时只回一条 / 干脆不回”。"""
+
+    def handle(self) -> None:
+        buf = b""
+        while True:
+            try:
+                chunk = self.request.recv(256)
+            except OSError:
+                return
+            if not chunk:
+                return
+            buf += chunk
+            while b"\r\n" in buf:
+                line, buf = buf.split(b"\r\n", 1)
+                self.server.got.append(line)      # type: ignore[attr-defined]
+
+
+class _SilentVVServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(self, addr, handler):
+        super().__init__(addr, handler)
+        self.got: list[bytes] = []
+
+
+class TestVJ7320NoAck(unittest.TestCase):
+    """7320 不等应答：不回 VOK 也算成功，连发不误判断线。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server = _SilentVVServer(("127.0.0.1", 17793), _SilentVVHandler)
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+        cls.log = logging.getLogger("vj7320-noack")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def test_rapid_sends_without_ack(self):
+        self.server.got.clear()
+        cfg = {
+            "name": "激光机2", "enabled": True, "transport": "socket",
+            "port": "127.0.0.1:17793", "baudrate": 19200, "framing": "8N1",
+            "protocol": "vj7320", "legacy_ack": False, "legacy_gap_ms": 5,
+            "timeout_ms": 800, "retries": 1,
+        }
+        dev = LaserDevice(1, "激光机2", cfg, dummy_bus(), self.log)
+        dev.start()
+        try:
+            deadline = time.time() + 5
+            while dev.state != DeviceState.READY and time.time() < deadline:
+                time.sleep(0.05)
+            self.assertEqual(dev.state, DeviceState.READY)
+
+            for s2 in range(1, 6):
+                res = dev.submit(make_setvars_job(3, s2, 4), ttl=5).result(timeout=6)
+                self.assertTrue(res.ok, f"S2={s2} 失败：{res.message}")
+
+            # 全部真实写到了“机器”，且机器一条都没回，仍然判成功、链路保持就绪
+            self.assertEqual(self.server.got, [
+                b"VV00030001", b"VV00030002", b"VV00030003",
+                b"VV00030004", b"VV00030005",
+            ])
+            self.assertEqual(dev.state, DeviceState.READY, "不应因为没回 VOK 判故障")
+            self.assertEqual(dev.consecutive_failures, 0)
+        finally:
+            dev.shutdown()
+
+
+class TestSendIndependence(unittest.TestCase):
+    """一台设备卡住/失败，不能拖住另一台（总超时而非逐台累加）。"""
+
+    def test_slow_device_does_not_block_fast_one(self):
+        from concurrent.futures import Future
+
+        from laserbridge.coordinator import PrintCoordinator
+        from laserbridge.jobs import JobResult
+        from laserbridge.state import MachineState, StateStore
+
+        store = StateStore(MachineState(s1=1, s2=1))
+        log = logging.getLogger("indep")
+
+        def make_dev(index: int, done: bool):
+            fut = Future()
+            if done:
+                fut.set_result(JobResult(True, "ok"))
+
+            def submit(job, ttl=15.0, _f=fut):
+                return _f
+
+            return types.SimpleNamespace(
+                index=index, enabled=True, state=DeviceState.READY,
+                name=f"设备{index + 1}", submit=submit,
+            )
+
+        fast = make_dev(0, True)
+        slow = make_dev(1, False)      # 永远不返回，模拟卡死
+        coord = PrintCoordinator([fast, slow], store, dummy_bus(), log,
+                                 {"send_timeout_s": 1.0}, pad_width=4)
+        st = store.snapshot()
+
+        started = time.monotonic()
+        delivered = coord._send_values(st, "test")
+        cost = time.monotonic() - started
+
+        self.assertTrue(delivered, "快的设备成功了，整体就应算下发成功")
+        self.assertLess(cost, 1.4, f"被慢设备拖住：{cost:.2f}s（应受总超时 1.0s 约束）")
+
+
 class TestFraming(unittest.TestCase):
     def test_parse_framing(self):
         from laserbridge.transport import parse_framing
@@ -264,41 +375,6 @@ class TestFraming(unittest.TestCase):
         self.assertEqual(parse_framing("8O2"), (8, "O", 2))
         self.assertEqual(parse_framing("乱写"), (8, "N", 1))
         self.assertEqual(parse_framing(None), (8, "N", 1))
-
-
-class TestRawMonitor(unittest.TestCase):
-    """报文监视：必须能抓到 GetVersion 的十六进制与激光机的 ACK 应答。"""
-
-    @classmethod
-    def setUpClass(cls):
-        cls.server, cls.state = laser_sim.serve_in_thread(17199)
-        cls.log = logging.getLogger("raw")
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.server.shutdown()
-        cls.server.server_close()
-
-    def test_tx_rx_hex(self):
-        events: list[str] = []
-        bus = dummy_bus()
-        bus.device_raw = types.SimpleNamespace(emit=lambda i, s: events.append(s))
-        cfg = {"name": "T1", "enabled": True, "transport": "socket",
-               "port": "127.0.0.1:17199", "baudrate": 19200, "framing": "8N1",
-               "timeout_ms": 800, "retries": 2}
-        dev = LaserDevice(0, "T1", cfg, bus, self.log)
-        dev.debug_raw = True
-        dev.start()
-        deadline = time.time() + 5
-        while dev.state != DeviceState.READY and time.time() < deadline:
-            time.sleep(0.05)
-        time.sleep(0.2)
-        dev.shutdown()
-
-        joined = "\n".join(events)
-        self.assertIn("TX", joined)
-        self.assertIn("47 65 74 56 65 72 73 69 6F 6E 3B 0D 0A", joined, "没抓到 GetVersion 的原始字节")
-        self.assertIn("06 3B 30 30 30 30 3B", joined, "没抓到 ACK;0000; 的原始应答")
 
 
 class TestRegisterHelpers(unittest.TestCase):

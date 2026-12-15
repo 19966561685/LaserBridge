@@ -135,12 +135,15 @@ class TestEndToEnd(unittest.TestCase):
         self.assertEqual(st.s1, 2, "打印信号不应改变 S1")
 
     def test_burst_print_signals(self):
-        """一次轮询内跳多件：先发当前号，再一次性把 S2 推进 delta。"""
+        """一次轮询内跳多件：必须逐件补发，不能把中间号丢掉。"""
         self.assertTrue(wait_for(lambda: self.l1.snapshot()["S1"] == "0001"))
         self.plc_state.print_pulse(3)
         self.assertTrue(wait_for(lambda: self.store.snapshot().s2 == 4),
                         f"状态={self.store.snapshot()}")
         self.assertEqual(self.store.snapshot().s1, 1, "打印信号不应改变 S1")
+        # 逐件补发后，激光机里应是最后一件的号 0003（而不是只发 0001）
+        self.assertTrue(wait_for(lambda: self.l1.snapshot()["S2"] == "0003"),
+                        f"激光机={self.l1.snapshot()}")
 
     def test_joint_signal_resets_s2(self):
         self.plc_state.print_pulse(5)

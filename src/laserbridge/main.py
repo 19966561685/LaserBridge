@@ -22,23 +22,54 @@ from .state import Bus  # noqa: E402
 from .ui.main_window import MainWindow  # noqa: E402
 
 
+_MUTEX_HANDLE = None          # 具名互斥量句柄，进程退出时由系统自动释放
+MUTEX_NAME = "LaserBridge_PLC_SingleInstance"
+
+
+def acquire_single_instance() -> bool:
+    """Windows 具名互斥量：同一台机器只允许一个实例。
+
+    返回 False 表示已经有一个在运行。句柄必须留着（放全局），
+    一旦被回收锁就释放了；进程崩溃时系统也会自动释放，不会像锁文件那样留下僵尸。
+    """
+    global _MUTEX_HANDLE
+    try:
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.restype = ctypes.c_void_p
+        _MUTEX_HANDLE = kernel32.CreateMutexW(None, False, MUTEX_NAME)
+        return ctypes.get_last_error() != 183      # ERROR_ALREADY_EXISTS
+    except Exception:  # noqa: BLE001  非 Windows 或调用失败时放行，别把人挡在门外
+        return True
+
+
 def main() -> int:
     QApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
     )
     app = QApplication(sys.argv)
     app.setApplicationName("LaserBridge")
-    app.setFont(QFont("Microsoft YaHei UI", 9))
+    app.setFont(QFont("Microsoft YaHei UI", 16))
 
     icon_file = resource_path("assets/app.ico")
     if icon_file.exists():
         app.setWindowIcon(QIcon(str(icon_file)))
 
+    if not acquire_single_instance():
+        QMessageBox.information(
+            None,
+            "软件已在运行",
+            "LaserBridge 已经打开了，请不要重复启动。\n\n"
+            "请切换到已运行的窗口（任务栏上找一下）。",
+        )
+        return 0
+
     cfg = load_config()
     bus = Bus()
     logger = setup_logging(bus)
     logger.info("=" * 60)
-    logger.info("程序启动 %s，配置文件：%s", "v3.0", app_dir() / "config" / "config.json")
+    logger.info("程序启动 %s，配置文件：%s", "v3.5", app_dir() / "config" / "config.json")
 
     try:
         window = MainWindow(cfg, bus, logger)
@@ -49,6 +80,8 @@ def main() -> int:
 
     window.show()
     return app.exec()
+
+
 
    
 if __name__ == "__main__":

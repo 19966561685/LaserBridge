@@ -6,7 +6,7 @@ import threading
 import time
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QFont, QIcon, QIntValidator
+from PySide6.QtGui import QFont, QGuiApplication, QIcon, QIntValidator
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -23,8 +23,10 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QSplitter,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -33,11 +35,38 @@ from .. import registers as R
 from ..config import resource_path, save_config
 from ..coordinator import PrintCoordinator
 from ..device import DeviceState, LaserDevice
-from ..jobs import make_probe_job, make_setvars_job
+from ..jobs import make_setvars_job
 from ..plc_link import PlcLink
-from .serial_scan import SerialScanDialog, combo_port, populate_port_combo
+from .display_view import DisplayView
+from .port_combo import combo_port, populate_port_combo
 
-APP_VERSION = "v3.0"
+APP_VERSION = "v3.5"
+
+def clean_dev_name(text: str, index: int) -> str:
+    """只留纯名字：历史配置里被写入过 `· VJxxxx` 后缀，去掉并按序号兜底。"""
+    base = str(text or "").split("·")[0].split("·")[0].strip()
+    return base or f"激光机{index + 1}"
+
+
+def fit_window_size(avail_w: int, avail_h: int) -> tuple[int, int]:
+    """按屏幕可用区域算窗口尺寸：优先 1620×940，但不能超出屏幕（1080p+缩放时逻辑尺寸会很小）。"""
+    w = min(1620, max(900, int(avail_w * 0.94)))
+    h = min(940, max(560, int(avail_h * 0.92)))
+    return min(w, avail_w), min(h, avail_h)
+
+
+def spread_row(row: QHBoxLayout, groups: list[list]) -> None:
+    """把若干组控件在整行里平均分布并居中（两端留等量空白）。"""
+    row.addStretch(1)
+    for group in groups:
+        box = QHBoxLayout()
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(8)
+        for widget in group:
+            box.addWidget(widget)
+        row.addLayout(box)
+        row.addStretch(1)
+
 
 STATE_COLOR = {
     DeviceState.OFFLINE: "#9aa0a6",
@@ -91,19 +120,20 @@ class DevicePanel(QGroupBox):
         self.index = index
         self.legacy = str(cfg.get("protocol") or ("vj7320" if index == 1 else "ultimate")) == "vj7320"
         name = cfg.get("name", f"激光机{index + 1}")
-        self.setTitle(f"{name}  ·  {'VJ7320' if self.legacy else 'VJ7739'}")
+        # 标题带型号后缀，但配置里只存纯名字，否则自动生效时会把后缀写回去、越叠越长
+        self.base_name = clean_dev_name(name, index)
+        self.setTitle(f"{self.base_name}  ·  {'VJ7320' if self.legacy else 'VJ7739'}")
 
 
         self.enable = QCheckBox("启用本设备")
         self.enable.setChecked(bool(cfg.get("enabled", True)))
 
-        self.transport = QComboBox()
-        self.transport.addItems(["serial", "socket"])
-        self.transport.setCurrentText(cfg.get("transport", "serial"))
+        # 界面上不再暴露“链路”：现场只有串口。仿真仍可通过 config 里 "transport": "socket" 切换
+        self.transport_kind = str(cfg.get("transport", "serial"))
 
         self.port = QComboBox()
         self.port.setEditable(True)
-        self.port.setMinimumWidth(240)
+        self.port.setMinimumWidth(340)
         populate_port_combo(self.port, str(cfg.get("port", "COM1")))
         self.btn_port_refresh = QPushButton("刷新")
         self.btn_port_refresh.setFixedWidth(52)
@@ -120,56 +150,56 @@ class DevicePanel(QGroupBox):
         self.baud.setRange(1200, 115200)
         self.baud.setSingleStep(600)
         self.baud.setValue(int(cfg.get("baudrate", 19200)))
+        self.baud.setMinimumWidth(170)
 
         form = QFormLayout()
         form.setLabelAlignment(Qt.AlignRight)
+        form.setVerticalSpacing(4)
+        form.setHorizontalSpacing(8)
         form.addRow("启用", self.enable)
-        form.addRow("链路", self.transport)
         form.addRow("端口", port_row)
-        form.addRow("波特率", self.baud)
 
         self.framing = QComboBox()
         self.framing.addItems(["8N1", "7E1", "8E1", "7O1"])
         self.framing.setCurrentText(str(cfg.get("framing", "8N1")))
+        self.framing.setMinimumWidth(150)
         self.framing.setToolTip("数据位/校验/停止位。Videojet 有些出厂是 7E1，默认 8N1")
         if self.legacy:
             self.framing.setCurrentText("8N1")
             self.framing.setEnabled(False)
             self.framing.setToolTip("7320 老机型按现场配置固定 19200-8N1，不可改")
-        form.addRow("帧格式", self.framing)
+        baud_framing = QHBoxLayout()
+        baud_framing.setSpacing(6)
+        baud_framing.addWidget(QLabel("波特率"))
+        baud_framing.addWidget(self.baud, 1)
+        baud_framing.addSpacing(10)
+        baud_framing.addWidget(QLabel("帧格式"))
+        baud_framing.addWidget(self.framing, 1)
+        form.addRow(baud_framing)
 
         self.lamp = QLabel("●")
-        self.lamp.setFont(QFont("Segoe UI", 16))
+        self.lamp.setFont(QFont("Segoe UI", 22))
         self.lamp.setStyleSheet(f"color:{STATE_COLOR[DeviceState.OFFLINE]};")
         self.state_text = QLabel(DeviceState.OFFLINE)
         self.state_text.setStyleSheet("font-weight:500;")
         self.detail = QLabel("")
         self.detail.setWordWrap(True)
-        self.detail.setStyleSheet("color: palette(mid); font-size: 11px;")
-        self.counter = QLabel("打标次数：-")
-        self.counter.setStyleSheet("font-size: 11px;")
+        self.detail.setStyleSheet("color: palette(mid);")
 
         lamp_row = QHBoxLayout()
         lamp_row.addWidget(self.lamp)
         lamp_row.addWidget(self.state_text, 1)
 
-        self.btn_probe = QPushButton("变量自检")
-        self.btn_probe.setToolTip("发送 GetVarNames 检查模板里是否存在 S1、S2")
-        self.btn_scan = QPushButton("串口诊断…")
-        self.btn_scan.setToolTip("逐个波特率探测，判断串口对面到底是不是激光机")
         self.diag = QLabel("连续失败 0 次")
-        self.diag.setStyleSheet("color: palette(mid); font-size: 11px;")
-        btn_row = QHBoxLayout()
-        btn_row.addWidget(self.btn_probe)
-        btn_row.addWidget(self.btn_scan)
+        self.diag.setStyleSheet("color: palette(mid);")
 
         layout = QVBoxLayout()
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(4)
         layout.addLayout(form)
         layout.addLayout(lamp_row)
         layout.addWidget(self.detail)
-        layout.addWidget(self.counter)
         layout.addWidget(self.diag)
-        layout.addLayout(btn_row)
         self.setLayout(layout)
 
     def set_state(self, state: str, detail: str) -> None:
@@ -180,14 +210,11 @@ class DevicePanel(QGroupBox):
     def set_diag(self, text: str) -> None:
         self.diag.setText(text)
 
-    def set_counter(self, value: int | None) -> None:
-        self.counter.setText(f"打标次数：{value if value is not None else '-'}")
-
     def read_cfg(self) -> dict:
         return {
-            "name": self.title(),
+            "name": self.base_name,
             "enabled": self.enable.isChecked(),
-            "transport": self.transport.currentText(),
+            "transport": self.transport_kind,
             "port": combo_port(self.port),
             "baudrate": self.baud.value(),
             "framing": self.framing.currentText(),
@@ -206,9 +233,20 @@ class MainWindow(QMainWindow):
         icon_file = resource_path("assets/app.ico")
         if icon_file.exists():
             self.setWindowIcon(QIcon(str(icon_file)))
-        self.resize(1120, 760)
+        self.setMinimumSize(900, 560)
+        screen = QGuiApplication.primaryScreen()
+        geo = screen.availableGeometry() if screen is not None else None
+        if geo is not None:
+            # 以“可用区域”为准，不用固定像素：1080p 且 150%/175% 缩放时逻辑尺寸只有 ~1000×600
+            w, h = fit_window_size(geo.width(), geo.height())
+        else:
+            w, h = 1280, 800
+        self.resize(w, h)
+        if geo is not None:
+            self.move(geo.center() - self.rect().center())
         self._last_state = None
         self._start_ts = time.monotonic()
+        self._split_ready = False
 
         self._build_ui(cfg)
         self._wire_bus()
@@ -223,7 +261,8 @@ class MainWindow(QMainWindow):
             )
         )
         self.devices = [
-            LaserDevice(i, d["name"], d, bus, logger) for i, d in enumerate(cfg["devices"])
+            LaserDevice(i, clean_dev_name(d.get("name", ""), i), d, bus, logger)
+            for i, d in enumerate(cfg["devices"])
         ]
         for dev in self.devices:
             dev.start()
@@ -251,17 +290,20 @@ class MainWindow(QMainWindow):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._refresh)
         self.timer.start(300)
+        self.page_display.set_params(
+            int(cfg.get("params", {}).get("interval_pulses", 0)),
+            int(cfg.get("params", {}).get("compensation_pulses", 0)),
+        )
+        for index, dev in enumerate(self.devices):
+            self.page_display.set_device(index, dev.enabled, dev.state)
 
         self._apply_timers: dict[int, QTimer] = {}
         for index, (panel, dev) in enumerate(zip(self.panels, self.devices)):
-            panel.btn_probe.clicked.connect(lambda _=False, d=dev: self._probe(d))
-            panel.btn_scan.clicked.connect(lambda _=False, d=dev: self._serial_scan(d))
             # 改端口/波特率/帧格式/链路后自动重连（省得忘了点“保存配置并重连”）
             timer = QTimer(self)
             timer.setSingleShot(True)
             timer.timeout.connect(lambda i=index: self._apply_device_cfg(i))
             self._apply_timers[index] = timer
-            panel.transport.currentTextChanged.connect(lambda _=None, i=index: self._schedule_apply(i))
             panel.baud.valueChanged.connect(lambda _=0, i=index: self._schedule_apply(i))
             panel.framing.currentTextChanged.connect(lambda _=None, i=index: self._schedule_apply(i))
             panel.port.activated.connect(lambda _=0, i=index: self._schedule_apply(i))
@@ -275,6 +317,7 @@ class MainWindow(QMainWindow):
         dev.enabled = checked
         self.log.info("%s %s", dev.name, "已启用" if checked else "已停用")
         self._refresh_enable_mask()
+        self.page_display.set_device(dev.index, checked, dev.state)
 
     def _refresh_enable_mask(self) -> None:
         """把两台激光机的启用状态合成一个值回写给 PLC（VW1038）：0/1/2/3。"""
@@ -286,25 +329,56 @@ class MainWindow(QMainWindow):
 
     # ---------------------------------------------------------------- 界面
     def _build_ui(self, cfg: dict) -> None:
+        self.page_display = DisplayView(cfg)
+        self.display_host = self._wrap_scroll(self.page_display)
+        self.page_param = self._build_param_page(cfg)
+
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self.display_host)
+        self.stack.addWidget(self.page_param)
+        self.setCentralWidget(self.stack)
+
+        self.setStyleSheet(
+            "QGroupBox{border:1px solid palette(mid); border-radius:6px;"
+            " margin-top:12px; padding-top:8px; font-weight:600;}"
+            "QGroupBox::title{subcontrol-origin:margin; left:10px; padding:0 4px; font-size:14pt;}"
+            "QComboBox, QSpinBox, QLineEdit{min-height:34px;}"
+            "QPushButton{min-height:34px; padding:0 10px;}"
+            "QComboBox QAbstractItemView{font-size:16pt;}"
+        )
+        self._build_toolbar()
+        self.show_display()
+
+    @staticmethod
+    def _wrap_scroll(widget: QWidget) -> QScrollArea:
+        """把一块内容包成可滚动区域：16pt 字号在 720p 逻辑屏上也挤不坏。"""
+        area = QScrollArea()
+        area.setWidgetResizable(True)
+        area.setFrameShape(QFrame.NoFrame)
+        area.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        area.setStyleSheet("QScrollArea{background:transparent;}")
+        area.setWidget(widget)
+        return area
+
+    def _build_param_page(self, cfg: dict) -> QWidget:
         central = QWidget()
         root = QVBoxLayout(central)
-        root.setContentsMargins(12, 12, 12, 12)
+        root.setContentsMargins(16, 14, 16, 14)
         root.setSpacing(10)
 
-        root.addWidget(self._build_header())
-        root.addWidget(self._build_vars())
-        root.addWidget(self._build_params())
+        self.box_header = self._build_header()
+        self.box_vars = self._build_vars()
+        self.box_params = self._build_params()
 
         device_row = QHBoxLayout()
-        device_row.setSpacing(10)
+        device_row.setSpacing(12)
         self.panels: list[DevicePanel] = []
         for i, dcfg in enumerate(cfg["devices"]):
             panel = DevicePanel(i, dcfg)
             self.panels.append(panel)
-            device_row.addWidget(panel)
+            device_row.addWidget(panel, 1)
         holder = QWidget()
         holder.setLayout(device_row)
-        root.addWidget(holder)
 
         log_frame = QFrame()
         log_frame.setObjectName("logFrame")
@@ -316,19 +390,77 @@ class MainWindow(QMainWindow):
         log_layout.setSpacing(4)
 
         log_title = QLabel("日志")
-        log_title.setStyleSheet("font-weight:500; padding-left:2px;")
+        log_title.setStyleSheet("font-weight:600; padding-left:2px;")
         log_layout.addWidget(log_title)
 
         self.logview = QPlainTextEdit()
         self.logview.setReadOnly(True)
         self.logview.setMaximumBlockCount(3000)
-        self.logview.setFont(QFont("Consolas", 9))
         self.logview.setStyleSheet("QPlainTextEdit{border:none;}")
         log_layout.addWidget(self.logview, 1)
-        root.addWidget(log_frame, 1)
 
-        self.setCentralWidget(central)
-        self._build_toolbar()
+        splitter = QSplitter(Qt.Vertical)
+        splitter.setObjectName("mainSplitter")
+        splitter.setChildrenCollapsible(False)
+        splitter.setHandleWidth(7)
+        splitter.setStyleSheet(
+            "QSplitter::handle:vertical{background: palette(midlight);"
+            " border-radius:3px; margin:1px 4px;}"
+        )
+        for widget, min_h in ((self._wrap_scroll(self.box_header), 64),
+                              (self._wrap_scroll(self.box_vars), 60),
+                              (self._wrap_scroll(self.box_params), 60),
+                              (self._wrap_scroll(holder), 140),
+                              (log_frame, 80)):
+            widget.setMinimumHeight(min_h)
+            splitter.addWidget(widget)
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 0)
+        splitter.setStretchFactor(2, 0)
+        splitter.setStretchFactor(3, 3)
+        splitter.setStretchFactor(4, 2)
+        splitter.setSizes([150, 90, 90, 330, 190])
+        self.splitter = splitter
+        root.addWidget(splitter, 1)
+        return central
+
+    def show_display(self) -> None:
+        self.stack.setCurrentWidget(self.display_host)
+        self.act_view.setText("参数界面")
+        self.act_view.setToolTip("切换到参数设置界面")
+
+    def show_params(self) -> None:
+        self.stack.setCurrentWidget(self.page_param)
+        self.act_view.setText("展示界面")
+        self.act_view.setToolTip("切换到只看数值的展示界面")
+        QTimer.singleShot(0, self._init_splitter_sizes)
+
+    def _toggle_view(self) -> None:
+        if self.stack.currentWidget() is self.display_host:
+            self.show_params()
+        else:
+            self.show_display()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if not self._split_ready:
+            # 首次显示后再分配，否则 Qt 会按最小高度重新折算
+            self._split_ready = True
+            QTimer.singleShot(0, self._init_splitter_sizes)
+
+    def _init_splitter_sizes(self) -> None:
+        """按分割区的真实可用高度分配：PLC/变量/参数给固定值，其余留给设备面板，日志留一条。
+
+        必须让四段之和等于可用高度，否则 Qt 会按比例压缩，设备面板会被挤到最小。
+        """
+        total = self.splitter.height() or max(420, self.height() - 90)
+        head, vars_h, params_h = 150, 96, 96
+        if total < 640:
+            log_h = max(80, int(total * 0.17))
+        else:
+            log_h = max(150, int(total * 0.26))
+        dev_h = max(140, total - head - vars_h - params_h - log_h)
+        self.splitter.setSizes([head, vars_h, params_h, dev_h, log_h])
 
     def _build_header(self) -> QWidget:
         box = QGroupBox("PLC 连接")
@@ -337,19 +469,18 @@ class MainWindow(QMainWindow):
         outer.setSpacing(8)
 
         self.edit_plc_host = QLineEdit(str(plc_cfg.get("host", "192.168.2.1")))
-        self.edit_plc_host.setFixedWidth(150)
-        self.edit_plc_host.setFont(QFont("Consolas", 10))
+        self.edit_plc_host.setFixedWidth(230)
         self.edit_plc_host.setPlaceholderText("例如 192.168.2.1")
 
         self.spin_plc_port = QSpinBox()
         self.spin_plc_port.setRange(1, 65535)
         self.spin_plc_port.setValue(int(plc_cfg.get("port", 502)))
-        self.spin_plc_port.setFixedWidth(90)
+        self.spin_plc_port.setFixedWidth(130)
 
         self.spin_plc_unit = QSpinBox()
         self.spin_plc_unit.setRange(0, 255)
         self.spin_plc_unit.setValue(int(plc_cfg.get("unit_id", 1)))
-        self.spin_plc_unit.setFixedWidth(70)
+        self.spin_plc_unit.setFixedWidth(100)
 
         self.lbl_conn = QLabel("未连接")
         self.lbl_conn.setStyleSheet("font-weight:500;")
@@ -358,30 +489,27 @@ class MainWindow(QMainWindow):
         self.lbl_print = QLabel("打印信号：-")
         self.lbl_reset = QLabel("复位请求：-")
 
-        row1 = QHBoxLayout()
-        row1.setSpacing(8)
-        row1.addWidget(QLabel("IP 地址"))
-        row1.addWidget(self.edit_plc_host)
-        row1.addSpacing(10)
-        row1.addWidget(QLabel("端口"))
-        row1.addWidget(self.spin_plc_port)
-        row1.addSpacing(10)
-        row1.addWidget(QLabel("从站号"))
-        row1.addWidget(self.spin_plc_unit)
-        row1.addSpacing(18)
-        row1.addWidget(QLabel("状态"))
-        row1.addWidget(self.lbl_conn)
-        row1.addStretch(1)
-
-        row2 = QHBoxLayout()
-        row2.setSpacing(18)
-        for widget in (self.lbl_hb, self.lbl_joint, self.lbl_print, self.lbl_reset):
-            row2.addWidget(widget)
-        row2.addSpacing(12)
         self.btn_counter = QPushButton("计数器校正…")
         self.btn_counter.clicked.connect(self._open_counter_dialog)
-        row2.addWidget(self.btn_counter)
-        row2.addStretch(1)
+
+        row1 = QHBoxLayout()
+        row1.setSpacing(0)
+        spread_row(row1, [
+            [QLabel("IP 地址"), self.edit_plc_host],
+            [QLabel("端口"), self.spin_plc_port],
+            [QLabel("从站号"), self.spin_plc_unit],
+            [QLabel("状态"), self.lbl_conn],
+        ])
+
+        row2 = QHBoxLayout()
+        row2.setSpacing(0)
+        spread_row(row2, [
+            [self.lbl_hb],
+            [self.lbl_joint],
+            [self.lbl_print],
+            [self.lbl_reset],
+            [self.btn_counter],
+        ])
 
         outer.addLayout(row1)
         outer.addLayout(row2)
@@ -400,8 +528,7 @@ class MainWindow(QMainWindow):
         validator = QIntValidator(0, 2_000_000_000, self)
         for edit in (self.edit_s1, self.edit_s2):
             edit.setValidator(validator)
-            edit.setFixedWidth(160)
-            edit.setFont(QFont("Consolas", 11))
+            edit.setFixedWidth(240)
             # 边输入边生效：不用点“应用”，下一件就打这个值
             edit.textChanged.connect(self._on_var_edited)
             edit.editingFinished.connect(self._on_var_edited)
@@ -412,15 +539,12 @@ class MainWindow(QMainWindow):
         btn_send.setToolTip("把当前 S1/S2 立刻发给激光机（不发打印指令）")
         btn_send.clicked.connect(self._send_now)
 
-        row.addWidget(QLabel("S1 棒号"))
-        row.addWidget(self.edit_s1)
-        row.addSpacing(18)
-        row.addWidget(QLabel("S2 流水号"))
-        row.addWidget(self.edit_s2)
-        row.addSpacing(12)
-        row.addWidget(btn_apply)
-        row.addWidget(btn_send)
-        row.addStretch(1)
+        row.setSpacing(0)
+        spread_row(row, [
+            [QLabel("S1 棒号"), self.edit_s1],
+            [QLabel("S2 流水号"), self.edit_s2],
+            [btn_apply, btn_send],
+        ])
 
         box.setLayout(row)
         return box
@@ -433,24 +557,22 @@ class MainWindow(QMainWindow):
         self.spin_interval = QSpinBox()
         self.spin_interval.setRange(0, 1_000_000)
         self.spin_interval.setValue(int(pcfg.get("interval_pulses", 0)))
-        self.spin_interval.setFixedWidth(130)
+        self.spin_interval.setFixedWidth(200)
 
         self.spin_compensation = QSpinBox()
         self.spin_compensation.setRange(0, 1_000_000)
         self.spin_compensation.setValue(int(pcfg.get("compensation_pulses", 0)))
-        self.spin_compensation.setFixedWidth(130)
+        self.spin_compensation.setFixedWidth(200)
 
         btn_write = QPushButton("写入 PLC")
         btn_write.clicked.connect(self._write_params)
 
-        row.addWidget(QLabel("棒号补偿脉冲"))  #通过它给每次来一个棒号后补偿一定脉冲才输出
-        row.addWidget(self.spin_compensation)
-        row.addSpacing(18)
-        row.addWidget(QLabel("打码间隔脉冲"))  #通过它来控制每次打码间隔多少脉冲
-        row.addWidget(self.spin_interval)
-        row.addSpacing(12)
-        row.addWidget(btn_write)
-        row.addStretch(1)
+        row.setSpacing(0)
+        spread_row(row, [
+            [QLabel("棒号补偿脉冲"), self.spin_compensation],   # 通过它给每次来一个棒号后补偿一定脉冲才输出
+            [QLabel("打码间隔脉冲"), self.spin_interval],       # 通过它来控制每次打码间隔多少脉冲
+            [btn_write],
+        ])
 
         box.setLayout(row)
         return box
@@ -459,19 +581,19 @@ class MainWindow(QMainWindow):
         bar = self.addToolBar("主工具栏")
         bar.setMovable(False)
 
+        self.act_view = QPushButton("参数界面")
+        self.act_view.setToolTip("切换到参数设置界面")
+        self.act_view.clicked.connect(self._toggle_view)
+
         self.act_run = QPushButton("停止运行")
         self.act_run.setToolTip("停止运行时不再向激光机下发变量；再点一次恢复")
         self.act_run.clicked.connect(self._toggle_sending)
-        self.act_raw = QPushButton("报文监视")
-        self.act_raw.setCheckable(True)
-        self.act_raw.setToolTip("在日志区显示串口实际收发的十六进制报文（排障用）")
-        self.act_raw.toggled.connect(self._toggle_raw)
         self.act_save = QPushButton("保存配置并重连")
         self.act_save.clicked.connect(self._save_and_reconnect)
 
-        bar.addWidget(self.act_run)
+        bar.addWidget(self.act_view)
         bar.addSeparator()
-        bar.addWidget(self.act_raw)
+        bar.addWidget(self.act_run)
         bar.addSeparator()
         bar.addWidget(self.act_save)
 
@@ -484,7 +606,6 @@ class MainWindow(QMainWindow):
         self.bus.log.connect(self._append_log)
         self.bus.device_state.connect(self._on_device_state)
         self.bus.device_diag.connect(self._on_device_diag)
-        self.bus.device_raw.connect(self._on_device_raw)
         self.bus.plc_state.connect(self._on_plc_state)
         self.bus.machine_state.connect(self._on_machine_state)
 
@@ -513,24 +634,18 @@ class MainWindow(QMainWindow):
 
     def _append_log(self, level: str, text: str) -> None:
         self.logview.appendPlainText(f"{text}")
+        if hasattr(self, "page_display"):
+            self.page_display.push_log(level, text)
 
     def _on_device_state(self, index: int, state: str, detail: str) -> None:
         if 0 <= index < len(self.panels):
             self.panels[index].set_state(state, detail)
-            if 0 <= index < len(self.devices):
-                self.panels[index].set_counter(self.devices[index].marking_counter)
+        if 0 <= index < len(self.devices):
+            self.page_display.set_device(index, self.devices[index].enabled, state)
 
     def _on_device_diag(self, index: int, text: str) -> None:
         if 0 <= index < len(self.panels):
             self.panels[index].set_diag(text)
-
-    def _toggle_raw(self, checked: bool) -> None:
-        for dev in self.devices:
-            dev.debug_raw = checked
-        self.log.info("报文监视%s", "已开启（日志区显示收发十六进制）" if checked else "已关闭")
-
-    def _on_device_raw(self, index: int, text: str) -> None:
-        self.logview.appendPlainText(text)
 
     def _on_plc_state(self, snapshot) -> None:
         if snapshot.plc_online:
@@ -544,10 +659,12 @@ class MainWindow(QMainWindow):
         self.lbl_joint.setText(f"接头信号：{snapshot.joint_seq}")
         self.lbl_print.setText(f"打印信号：{snapshot.print_seq}")
         self.lbl_reset.setText(f"复位请求：{snapshot.reset_req}")
+        self.page_display.set_plc(snapshot)
 
     def _on_machine_state(self, snapshot) -> None:
         self._last_state = snapshot
         self._sync_edits(snapshot)
+        self.page_display.set_vars(snapshot, self.pad_width)
 
     def _sync_edits(self, snapshot) -> None:
         """把状态里的值回填到输入框（补零），期间屏蔽信号避免回环。"""
@@ -563,9 +680,7 @@ class MainWindow(QMainWindow):
             self._syncing = False
 
     def _refresh(self) -> None:
-        for panel, dev in zip(self.panels, self.devices):
-            if dev.state in (DeviceState.OFFLINE, DeviceState.CONNECTING, DeviceState.ERROR):
-                panel.set_counter(dev.marking_counter)
+        """保留给定时器调用（目前无需周期刷新，状态由信号驱动）。"""
 
     # ---------------------------------------------------------------- 动作
     def _apply_vars(self) -> None:
@@ -691,6 +806,7 @@ class MainWindow(QMainWindow):
         self.cfg["params"]["interval_pulses"] = interval
         self.cfg["params"]["compensation_pulses"] = compensation
         save_config(self.cfg)
+        self.page_display.set_params(interval, compensation)
         self.log.info("棒号补偿 / 打码间隔已写入并保存：%s", msg)
 
     def _open_counter_dialog(self) -> None:
@@ -724,10 +840,6 @@ class MainWindow(QMainWindow):
                     dev.submit(make_setvars_job(1, 1, self.pad_width, "计数器校正归零"), ttl=5.0)
             self.log.info("S1 / S2 已重置为 0001")
 
-    def _probe(self, dev: LaserDevice) -> None:
-        dev.submit(make_probe_job(), ttl=5.0)
-
-    def _schedule_apply(self, index: int) -> None:
         timer = self._apply_timers.get(index)
         if timer is not None:
             timer.start(700)
@@ -745,16 +857,6 @@ class MainWindow(QMainWindow):
             index + 1, cfg["port"], cfg["baudrate"], cfg.get("framing", "8N1"),
         )
 
-    def _serial_scan(self, dev: LaserDevice) -> None:
-        """先释放该设备的串口，再做诊断，结束后自动恢复链路。"""
-        port = str(dev.cfg.get("port", ""))
-        baud = int(dev.cfg.get("baudrate", 19200))
-        dev.shutdown()
-        try:
-            dlg = SerialScanDialog(port, baud, self, str(dev.cfg.get("framing", "8N1")))
-            dlg.exec()
-        finally:
-            dev.start()
 
     # ---------------------------------------------------------------- 退出
     def closeEvent(self, event) -> None:  # noqa: N802

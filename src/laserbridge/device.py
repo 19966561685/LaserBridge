@@ -59,12 +59,16 @@ class LaserDevice:
         self._next_connect_at = 0.0
         self.consecutive_failures = 0
         self.last_ok_at = 0.0
-        self.debug_raw = False          # 报文监视开关（界面上可切换）
         # 激光机2 固定为 7320 老机型协议（配置里可用 "protocol" 覆盖，界面不暴露）
         self.protocol = str(cfg.get("protocol") or ("vj7320" if index == 1 else "ultimate"))
         self.is_legacy = self.protocol == "vj7320"
         self.last_vars: tuple[str, str] | None = None   # 7320 探活要重发这组值
         self._health_interval = 5.0 if self.is_legacy else 2.0
+        # 7320 连续下发时可能只回一条 VOK（甚至不回），但变量其实已经写进去了。
+        # 所以默认“不等应答”：写完即成功，避免误判断线；需要时可用 legacy_ack 打开。
+        self.requires_legacy_ack = bool(cfg.get("legacy_ack", False))
+        self._legacy_gap_s = float(cfg.get("legacy_gap_ms", 30)) / 1000.0
+        self._legacy_last_write = 0.0
 
     # ------------------------------------------------------------ 生命周期
     def start(self) -> None:
@@ -94,21 +98,16 @@ class LaserDevice:
         self.protocol = str(self.cfg.get("protocol") or ("vj7320" if self.index == 1 else "ultimate"))
         self.is_legacy = self.protocol == "vj7320"
         self._health_interval = 5.0 if self.is_legacy else 2.0
+        # 7320 连续下发时可能只回一条 VOK（甚至不回），但变量其实已经写进去了。
+        # 所以默认“不等应答”：写完即成功，避免误判断线；需要时可用 legacy_ack 打开。
+        self.requires_legacy_ack = bool(cfg.get("legacy_ack", False))
+        self._legacy_gap_s = float(cfg.get("legacy_gap_ms", 30)) / 1000.0
+        self._legacy_last_write = 0.0
         self.state = DeviceState.OFFLINE
         self._emit_state("参数已更新")
         self.start()
 
     # ------------------------------------------------------------ 状态广播
-    def _raw_sink(self, direction: str, data: bytes) -> None:
-        if not self.debug_raw:
-            return
-        hexs = " ".join(f"{b:02X}" for b in data)
-        text = data.decode("utf-8", "replace").replace("\r", "\\r").replace("\n", "\\n")
-        try:
-            self.bus.device_raw.emit(self.index, f"[{self.name}] {direction} {len(data)}B  {hexs}   «{text}»")
-        except Exception:  # noqa: BLE001
-            pass
-
     def diag_text(self) -> str:
         parts = [f"连续失败 {self.consecutive_failures} 次"]
         if self.last_ok_at:
@@ -204,11 +203,30 @@ class LaserDevice:
             else:
                 self._set_state(DeviceState.READY)
 
+    def _drain_pending(self, budget: float) -> None:
+        """把串口里已经到达的行读掉，最多花 budget 秒，不等待、不判定。"""
+        transport = self._transport
+        if transport is None:
+            return
+        deadline = time.monotonic() + budget
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            try:
+                transport.read_frame(remaining)
+            except TimeoutError:
+                return
+            except Exception:  # noqa: BLE001
+                return
+
     def _legacy_health_check(self) -> None:
         """7320 没有 GetStatusCode，探活就是"把当前变量再下发一次"（幂等，收到 VOK 即在）。
 
         变量重发不会触发打标 —— 7320 的打标由它自己的硬件触发，设变量只是改内容。
         """
+        if not self.requires_legacy_ack:
+            return                       # 无应答模式：不主动探活，避免误判断线
         if self.last_vars is None:
             return                       # 还没下发过，等协调器补发
         try:
@@ -235,7 +253,6 @@ class LaserDevice:
 
         # 关键：端口打开成功不代表对面是激光机，必须发一条命令并收到合法应答
         self._transport = transport
-        transport.raw_log = self._raw_sink
 
         if self.is_legacy:
             # 7320 没有 GetVersion / 状态查询：串口打开即视为链路可用，
@@ -330,6 +347,19 @@ class LaserDevice:
         s1 = str(args[1]) if len(args) > 1 else "0001"
         s2 = str(args[3]) if len(args) > 3 else "0001"
         frame = vj7320.encode_vars(s1, s2)
+
+        if not self.requires_legacy_ack:
+            # 无应答模式：只保证“写进串口”，不回读判定。
+            # 7320 是纯接收方，变量写进去就生效，打标由硬件触发，不需要回执。
+            gap = self._legacy_gap_s - (time.monotonic() - self._legacy_last_write)
+            if gap > 0:
+                time.sleep(min(gap, 0.2))      # 给它的解析器留一行间隔，避免两条粘一起
+            transport.write(frame)
+            self._legacy_last_write = time.monotonic()
+            self.last_vars = (vj7320.to_field(s1), vj7320.to_field(s2))
+            self.last_ok_at = time.time()
+            self._drain_pending(0.02)          # 迟到的 VOK 读掉，别留给下一条误判
+            return Result(True, code="NOACK", args=list(self.last_vars))
 
         for _ in range(attempts):
             transport.write(frame)

@@ -32,6 +32,8 @@ class PrintCoordinator(threading.Thread):
         #   send_first   —— 打印信号是"这一件要打"的触发（先按当前号发，再 +1 备下一件）
         #   advance_first—— 打印信号是"这一件已打完"的回执（先 +1，把下一件的号发进去）
         self.print_order = str((cfg or {}).get("order", "send_first"))
+        # 一次轮询里 PLC 计数可能跳多件（产线快于轮询），逐件补发但要有上限，防止 8000 号那种情况
+        self.max_catchup = int((cfg or {}).get("max_catchup", 10))
         self.send_timeout = float((cfg or {}).get("send_timeout_s", 4.0))
         self._stop_event = threading.Event()
         self._synced: dict[int, bool] = {}
@@ -103,20 +105,41 @@ class PrintCoordinator(threading.Thread):
                             delta, self._fmt(st.s1), self._fmt(st.s2),
                         )
                     else:
-                        # 先按“这一件”的号下发（此时 S2 还是 0001），再把 S2+1 备下一件
-                        current = st
-                        if current.sending:
-                            self._send_values(current, "打印信号")
-                        else:
-                            self.log.warning(
-                                "软件已停止运行，本件 %s/%s 未下发",
-                                self._fmt(current.s1), self._fmt(current.s2),
+                        # 先按“这一件”的号下发（此时 S2 还是 0001），再逐件推进
+                        base = st.s2
+                        burst = min(delta, self.max_catchup)
+                        delivered = 0
+                        for i in range(burst):
+                            item = self.store.update(s2=base + i)
+                            if not item.sending:
+                                self.log.warning(
+                                    "软件已停止运行，本件 %s/%s 未下发",
+                                    self._fmt(item.s1), self._fmt(item.s2),
+                                )
+                                break
+                            reason_i = "打印信号" if burst == 1 else f"打印信号 {i + 1}/{burst}"
+                            if not self._send_values(item, reason_i):
+                                self.log.error("第 %d/%d 件下发失败，后续不再补发", i + 1, burst)
+                                break
+                            delivered += 1
+
+                        st = self.store.update(s2=base + delta)
+                        if delta == 1:
+                            self.log.info(
+                                "打印信号 ×1 → 已下发 S1=%s S2=%s，下一件 S2=%s",
+                                self._fmt(st.s1), self._fmt(base), self._fmt(st.s2),
                             )
-                        st = self.store.update(s2=current.s2 + delta)
-                        self.log.info(
-                            "打印信号 ×%d → 已下发 S1=%s S2=%s，下一件 S2=%s",
-                            delta, self._fmt(current.s1), self._fmt(current.s2), self._fmt(st.s2),
-                        )
+                        else:
+                            self.log.info(
+                                "打印信号 ×%d → 逐件补发 %d 件（%s~%s），S2 现为 %s",
+                                delta, delivered, self._fmt(base),
+                                self._fmt(base + delivered - 1) if delivered else "-", self._fmt(st.s2),
+                            )
+                        if delta > burst:
+                            self.log.warning(
+                                "打印信号一次跳 %d 件，超过单次补发上限 %d（请检查 PLC 计数与节拍）",
+                                delta, burst,
+                            )
                         changed = False   # 本件已发；不要再把“下一件”的号刷给激光机
 
             # 复位请求（电平式）：PLC 置 1 → S1、S2 归 0001 → 软件把该地址清 0
@@ -155,11 +178,12 @@ class PrintCoordinator(threading.Thread):
             self.log.warning("%s 一次变化 %d 次，请检查 PLC 节拍或轮询周期", name, delta)
         return delta
 
-    def _send_values(self, st, reason: str, only: list[LaserDevice] | None = None) -> None:
+    def _send_values(self, st, reason: str, only: list[LaserDevice] | None = None) -> bool:
+        """下发一组变量；返回是否至少有一台设备成功收到。"""
         active = [d for d in (only or self.devices) if d.enabled and d.state == DeviceState.READY]
         if not active:
             self.log.warning("没有就绪的设备，变量 %s/%s 未下发", self._fmt(st.s1), self._fmt(st.s2))
-            return
+            return False
 
         futures = []
         for dev in active:
@@ -169,14 +193,22 @@ class PrintCoordinator(threading.Thread):
             futures.append((dev, fut))
 
         errcode = R.ERR_NONE
+        delivered = False
+        # 两台设备各自在自己的线程里并行下发：这里共用一个总超时，
+        # 一台慢/失败不能拖住另一台（原实现是“逐台各等 1.5s”，会叠加成 3s）。
+        deadline = time.monotonic() + self.send_timeout
         for dev, fut in futures:
+            remain = max(0.05, deadline - time.monotonic())
             try:
-                res: JobResult = fut.result(timeout=self.send_timeout)
+                res: JobResult = fut.result(timeout=remain)
             except Exception:  # noqa: BLE001
-                res = JobResult(False, "下发超时", R.ERR_DEV1_SEND if dev.index == 0 else R.ERR_DEV2_SEND)
+                res = JobResult(False, f"下发超时（{remain:.1f}s）",
+                                R.ERR_DEV1_SEND if dev.index == 0 else R.ERR_DEV2_SEND)
             if not res.ok:
                 errcode = res.errcode or (R.ERR_DEV1_SEND if dev.index == 0 else R.ERR_DEV2_SEND)
                 self.log.error("[%s] 下发失败：%s", dev.name, res.message)
+            else:
+                delivered = True
 
         if errcode:
             self.store.update(errcode=errcode)
@@ -184,6 +216,7 @@ class PrintCoordinator(threading.Thread):
             R.ERR_DEV1_NAK, R.ERR_DEV2_NAK, R.ERR_DEV1_SEND, R.ERR_DEV2_SEND
         ):
             self.store.update(errcode=R.ERR_NONE)
+        return delivered
 
     def _sync_ready_devices(self, st, initial: bool = False) -> None:
         """设备刚连上（或断线重连）时，补发一次当前值，避免激光机里还是旧码。"""

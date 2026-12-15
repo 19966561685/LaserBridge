@@ -3,7 +3,7 @@
     "host": "192.168.2.1",
     "port": 502,
     "unit_id": 1,
-    "poll_ms": 80,
+    "poll_ms": 50,
     "timeout_ms": 1000,
     "heartbeat_timeout_s": 2.5
   },
@@ -13,8 +13,9 @@
     "pad_width": 4
   },
   "print": {
-    "send_timeout_s": 4.0,
-    "order": "send_first"
+    "send_timeout_s": 1.5,
+    "order": "send_first",
+    "max_catchup": 10
   },
   "params": {
     "interval_pulses": 0,
@@ -40,7 +41,8 @@
       "framing": "8N1",
       "timeout_ms": 800,
       "retries": 2,
-      "protocol": "vj7320"
+      "legacy_ack": false,
+      "legacy_gap_ms": 30
     }
   ]
 }

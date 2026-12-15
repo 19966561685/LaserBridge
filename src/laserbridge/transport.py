@@ -40,17 +40,7 @@ class Transport:
         """链路层面的额外提示（例如“这是蓝牙串口”），默认无。"""
         return ""
 
-    def _emit_raw(self, direction: str, data: bytes) -> None:
-        """报文监视：把实际收发的原始字节抛给上层（默认不启用）。"""
-        fn = getattr(self, "raw_log", None)
-        if fn is None:
-            return
-        try:
-            fn(direction, bytes(data))
-        except Exception:  # noqa: BLE001
-            pass
-
-    def reset_buffer(self) -> None:
+    def reset_buffer(self) -> None: 
         self._buf.clear()
 
     def read_frame(self, timeout: float) -> bytes:
@@ -69,7 +59,6 @@ class Transport:
                 raise TimeoutError("等待应答超时")
             chunk = self._read_some(min(remaining, 0.2))
             if chunk:
-                self._emit_raw("RX", chunk)      # 收到的每个字节块（含乱码）都上报
                 self._buf.extend(chunk)
 
 
@@ -117,7 +106,6 @@ class SerialTransport(Transport):
     def write(self, data: bytes) -> None:
         if self._ser is None:
             raise TransportError("串口未打开")
-        self._emit_raw("TX", data)
         try:
             self._ser.write(data)
             self._ser.flush()
@@ -165,7 +153,6 @@ class SocketTransport(Transport):
     def write(self, data: bytes) -> None:
         if self._sock is None:
             raise TransportError("连接未建立")
-        self._emit_raw("TX", data)
         try:
             self._sock.sendall(data)
         except Exception as exc:  # noqa: BLE001
