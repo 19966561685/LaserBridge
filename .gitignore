@@ -5,3 +5,6 @@ __pycache__/
 *.pyc
 logs/
 .tools/
+
+# 现场 SOP 与现场日志（仅本地，不入库）
+现场操作sop/
